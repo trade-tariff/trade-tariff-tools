@@ -354,7 +354,8 @@ jobs:
           path: .trade-tariff-tools
       - id: result
         env:
-          BUILD_RESULT: ${{ needs.build.result }}
+          # The arm64 build runs in configure, so a configure failure is a build failure.
+          BUILD_RESULT: ${{ needs.configure.result == 'failure' && 'failure' || needs.build.result }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           ENVIRONMENT: ${{ inputs.environment }}
           FPO_TEST_RESULT: ${{ needs.e2e-test-fpo.result }}

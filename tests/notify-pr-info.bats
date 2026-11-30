@@ -251,7 +251,7 @@ STUB
 @test "deploy-ecs derives notification results with the shared script" {
   workflow="$repo_root/.github/workflows/deploy-ecs.yml"
 
-  run grep -F "BUILD_RESULT: \${{ needs.build.result }}" "$workflow"
+  run grep -F "BUILD_RESULT: \${{ needs.configure.result == 'failure' && 'failure' || needs.build.result }}" "$workflow"
   [ "$status" -eq 0 ]
 
   run grep -F ".trade-tariff-tools/scripts/deploy-result.sh" "$workflow"
@@ -393,4 +393,26 @@ STUB
   output_content="$(cat "$GITHUB_OUTPUT")"
   assert_contains "$output_content" "<https://github.com/trade-tariff/example/pull/123|#123 — Unlabelled PR>"
   assert_not_contains "$output_content" "Risk:"
+}
+
+@test "deploy workflows report a configure failure as a build failure" {
+  for workflow in deploy-ecs.yml deploy-ecs-v2.yml; do
+    run ruby -ryaml -e '
+      steps = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("notify").fetch("steps")
+      result = steps.find { |s| s["id"] == "result" }
+      expected = "${{ needs.configure.result == #{39.chr}failure#{39.chr} && #{39.chr}failure#{39.chr} || needs.build.result }}"
+      abort "BUILD_RESULT must include the configure result" unless result.dig("env", "BUILD_RESULT") == expected
+    ' "$repo_root/.github/workflows/$workflow"
+
+    [ "$status" -eq 0 ] || fail "$output"
+  done
+
+  for script in deploy-result.sh deploy-result-v2.sh; do
+    export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/output-$script"
+    run env BUILD_RESULT=failure DEPLOY_RESULT=skipped TARIFF_TEST_RESULT=skipped FPO_TEST_RESULT=skipped E2E_TEST_RESULT=skipped \
+      TEST_FLAVOUR=tariff TEST_PROJECTS="" ENVIRONMENT=development "$repo_root/scripts/$script"
+
+    [ "$status" -eq 0 ] || fail "$output"
+    assert_contains "$(cat "$GITHUB_OUTPUT")" "Deploy to development failed during build"
+  done
 }
