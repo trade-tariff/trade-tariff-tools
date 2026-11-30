@@ -332,6 +332,9 @@ jobs:
       - e2e-test-tariff
       - e2e-test-fpo
       - rollback
+    env:
+      # A step if: cannot read secrets, so callers without the key skip the PR token step.
+      HAS_CHECKOUT_APP_KEY: ${{ secrets.checkout-app-private-key != '' }}
     steps:
       - uses: trade-tariff/trade-tariff-tools/.github/actions/checkout-application-repository@main
         with:
@@ -387,6 +390,7 @@ jobs:
         run: .trade-tariff-tools/scripts/deploy-run-superseded.sh
 
       - id: pr-token
+        if: env.HAS_CHECKOUT_APP_KEY == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@v3.4.0
         with:
