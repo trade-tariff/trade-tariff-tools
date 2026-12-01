@@ -416,3 +416,21 @@ STUB
     assert_contains "$(cat "$GITHUB_OUTPUT")" "Deploy to development failed during build"
   done
 }
+
+@test "deploy workflows skip the PR token step without the app key" {
+  for workflow in deploy-ecs.yml deploy-ecs-v2.yml; do
+    run ruby -ryaml -e '
+      notify = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("notify")
+      flag = "${{ secrets.checkout-app-private-key != #{39.chr}#{39.chr} }}"
+      abort "notify must set HAS_CHECKOUT_APP_KEY from the secret" unless notify.dig("env", "HAS_CHECKOUT_APP_KEY") == flag
+      step = notify.fetch("steps").find { |s| s["id"] == "pr-token" }
+      condition = step.fetch("if", "").delete_prefix("${{ ").delete_suffix(" }}")
+      abort "pr-token must run only with the app key" unless condition == "env.HAS_CHECKOUT_APP_KEY == #{39.chr}true#{39.chr}"
+      abort "pr-token must stay optional" unless step["continue-on-error"] == true
+      pr_info = notify.fetch("steps").find { |s| s["id"] == "pr-info" }
+      abort "pr-info must fall back to github.token" unless pr_info.dig("env", "GH_TOKEN") == "${{ steps.pr-token.outputs.token || github.token }}"
+    ' "$repo_root/.github/workflows/$workflow"
+
+    [ "$status" -eq 0 ] || fail "$output"
+  done
+}
