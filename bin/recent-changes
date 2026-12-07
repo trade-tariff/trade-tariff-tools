@@ -1,0 +1,853 @@
+#!/usr/bin/env bash
+
+[[ "$TRACE" ]] && set -o xtrace
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o noclobber
+# Raw responses and CLI arguments can contain private data. Do not trace them.
+set +o xtrace
+export AWS_PAGER='' AWS_CLI_AUTO_PROMPT=off GH_PROMPT_DISABLED=1
+
+usage() {
+  cat <<'USAGE'
+Usage: bin/recent-changes [options] [development|staging|production]
+
+List the changes to one Trade Tariff environment in a recent time window, as
+one timeline in UTC, newest first. Use it in the first minutes of an incident
+to answer "what changed?".
+
+The command reads these sources. It does not change anything.
+
+  github      Runs of deploy-to-<env>.yml in visible, non-archived trade-tariff
+              repositories, including Terraform. Development also checks
+              deploy-to-development-full.yml. Needs gh.
+  ecs         ECS service deployments, including manual force-new-deployment
+              and rollbacks. Needs AWS credentials.
+  rds         RDS events, such as reboots, failovers, maintenance and
+              parameter changes. Needs AWS credentials.
+  cloudtrail  Changes to RDS, ECS, ElastiCache, OpenSearch, load balancers,
+              secrets, CloudFront, WAF and Route 53, by a person or by
+              automation. The command looks up 21 event names,
+              such as ModifyDBCluster, UpdateService and ExecuteCommand. Needs
+              AWS credentials. SQL changes inside the database, such as
+              ALTER DATABASE, are not in CloudTrail.
+
+Arguments:
+  environment     development, staging or production (default: production)
+
+Options:
+  -s, --since DURATION    How far back to look, for example 30m, 2h or 1d.
+                          The maximum is 14d. (default: 2h)
+  --verbose               Show full safe details, warnings and coverage notes
+  --hyperlinks MODE       auto (default), always or never. Auto uses OSC 8 on
+                          a terminal (not TERM=dumb). Elsewhere, the URLs
+                          appear inline after the summary or verbose details.
+                          Use never if your terminal does not show links.
+  -h, --help              Show this help
+
+Environment:
+  AWS_PROFILE     Optional. The AWS profile to use. The account must match the
+                  environment, or the AWS sources are skipped.
+  TRACE           Ignored after startup to keep raw response data private.
+  NO_COLOR        Optional. Set to any value to turn off the status colours.
+  CLICOLOR_FORCE  Optional. Set to any value to show the status colours when
+                  the output is not a terminal.
+
+Outputs:
+  A compact table with TIME (UTC), SOURCE, WHAT, STATUS and SUMMARY.
+  A GitHub summary shows the short commit SHA and any re-run attempt number.
+  The report omits actor names, commit messages and raw diagnostic text.
+  The summary text (or --verbose details) links to a validated GitHub run or
+  region-specific AWS console/history page, not an exact AWS event. Without
+  OSC 8, the URL follows the text inline. Unsafe or missing URLs show plain
+  text with [evidence unavailable]. There are no numbered URL references.
+  --verbose shows more timestamps, warning categories and coverage notes. On a
+  terminal, a failed or rolled back change is red, an unfinished change is
+  yellow and a successful change is green. A
+  change shows if it was active in the window. TIME is when it started, so a
+  deploy that started before the window and ended in it shows an earlier
+  time. A re-run deploy shows the start of its latest attempt.
+  A source summary precedes the timeline. Manual follow-up ends the report.
+  CloudTrail accepted means the request was accepted, not that it completed.
+  Every gh/aws invocation has a 30-second deadline. GitHub and ECS each use
+  at most four workers. The UTC cutoff is captured once, before any queries.
+  Deployment outcomes and timestamps after the cutoff are labelled as later
+  observations. Historical status at the cutoff is unavailable.
+  Warnings about skipped, failed or incomplete sources go to stderr.
+
+Exit codes:
+  0  All sources were read completely
+  1  One or more sources were skipped, failed or incomplete, or a required
+     tool is missing
+  2  Usage error
+USAGE
+}
+
+environment="production"
+since="2h"
+region="eu-west-2"
+github_org="trade-tariff"
+verbose=0
+hyperlinks=auto
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -s|--since)
+      if [[ "$#" -lt 2 ]]; then
+        echo "--since needs a duration, for example 30m, 2h or 1d" >&2
+        exit 2
+      fi
+      since="$2"
+      shift 2
+      ;;
+    --verbose)
+      verbose=1
+      shift
+      ;;
+    --hyperlinks)
+      if [[ "$#" -lt 2 ]] || [[ ! "$2" =~ ^(auto|always|never)$ ]]; then
+        echo "--hyperlinks needs auto, always or never" >&2
+        exit 2
+      fi
+      hyperlinks="$2"
+      shift 2
+      ;;
+    development|staging|production)
+      environment="$1"
+      shift
+      ;;
+    *)
+      echo "Unknown argument" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# A leading zero is not allowed, because bash reads 08 as a bad octal number.
+if [[ ! "$since" =~ ^([1-9][0-9]*)([mhd])$ ]]; then
+  echo "--since needs a duration, for example 30m, 2h or 1d" >&2
+  exit 2
+fi
+# 14 days is at most 20160 minutes. Reject longer strings before arithmetic.
+if [[ "${#BASH_REMATCH[1]}" -gt 5 ]]; then
+  echo "--since must be 14d or less" >&2
+  exit 2
+fi
+case "${BASH_REMATCH[2]}" in
+  m) since_seconds=$((BASH_REMATCH[1] * 60)) ;;
+  h) since_seconds=$((BASH_REMATCH[1] * 3600)) ;;
+  d) since_seconds=$((BASH_REMATCH[1] * 86400)) ;;
+esac
+# RDS keeps events for 14 days only.
+if [[ "$since_seconds" -gt $((14 * 86400)) ]]; then
+  echo "--since must be 14d or less" >&2
+  exit 2
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "Missing required command: jq" >&2
+  exit 1
+fi
+
+case "$environment" in
+  development) account_id="844815912454" ;;
+  staging) account_id="451934005581" ;;
+  production) account_id="382373577178" ;;
+esac
+cluster="trade-tariff-cluster-$environment"
+
+now_epoch="$(date -u +%s)"
+since_epoch=$((now_epoch - since_seconds))
+# GitHub runs and ECS deployments are found by creation time, but a deploy can
+# be active in the window after it was created: a GitHub re-run keeps the
+# created time of the first attempt, and an ECS deployment can start before
+# the window and roll back in it. So ask for changes created before the
+# window too, and keep the ones that were active in the window. GitHub allows
+# a re-run for 30 days. An ECS deployment ends in minutes or hours.
+github_lookback_epoch=$((since_epoch - 30 * 86400))
+ecs_lookback_epoch=$((since_epoch - 7 * 86400))
+# All times go through jq, so the command works with GNU date and BSD date.
+since_iso="$(jq -nr --argjson t "$since_epoch" '$t | todate')"
+now_iso="$(jq -nr --argjson t "$now_epoch" '$t | todate')"
+github_lookback_iso="$(jq -nr --argjson t "$github_lookback_epoch" '$t | todate')"
+ecs_lookback_iso="$(jq -nr --argjson t "$ecs_lookback_epoch" '$t | todate')"
+
+# A glob with no match gives no words, so an empty result is not an error.
+shopt -s nullglob
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+# Shared jq functions.
+#
+# epoch: convert an AWS or GitHub timestamp to Unix seconds. AWS CLI gives
+# times such as 2026-10-22T14:20:01.123000+01:00. GitHub gives
+# 2026-10-22T14:20:01Z. jq cannot read the fraction or the offset, so cut the
+# time to whole seconds and apply the offset by hand.
+#
+# row: print one timeline row as TSV, on one line. Line breaks and runs of
+# spaces in a field become one space. A row has no empty fields, because bash
+# "read" joins empty tab-separated fields together.
+# shellcheck disable=SC2016 # $ is jq syntax, not shell
+jq_lib='
+def epoch:
+  if type == "number" then floor
+  else
+    (.[0:19] + "Z" | fromdateiso8601)
+    - ([capture("(?<sign>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")] | first
+       | if . == null then 0
+         else ((.h | tonumber) * 3600 + (.m | tonumber) * 60)
+              * (if .sign == "+" then 1 else -1 end)
+         end)
+  end;
+# active: an ECS deployment must start by the cutoff and be created in the
+# window, finish after the window starts (even after the cutoff), or have an
+# unfinished status. A stopped deployment can have no finishedAt, so a missing
+# finishedAt alone does not mean it is active.
+def active($since; $end):
+  (((.startedAt // .createdAt) | epoch) <= $end)
+  and (((.createdAt // .startedAt) | epoch) >= $since
+  or (if .finishedAt != null then (.finishedAt | epoch) >= $since
+      else [.status] | inside(["PENDING", "IN_PROGRESS", "STOP_REQUESTED",
+                               "ROLLBACK_REQUESTED", "ROLLBACK_IN_PROGRESS"])
+      end));
+# Only these request fields can reach the report. Never render whole objects,
+# secret values, environment variables, user data or ExecuteCommand commands.
+def safe_details:
+  .eventName as $name | (.requestParameters // {}) as $p
+  | (if $name == "UpdateService" then
+       ["cluster", "service", "taskDefinition", "desiredCount", "forceNewDeployment"]
+     elif ($name == "ModifyDBCluster" or $name == "ModifyDBInstance") then
+       ["dBClusterIdentifier", "dBInstanceIdentifier", "applyImmediately",
+        "dBInstanceClass", "allocatedStorage", "maxAllocatedStorage", "engineVersion"]
+     elif ($name == "ModifyDBParameterGroup" or $name == "ModifyDBClusterParameterGroup") then
+       ["dBParameterGroupName", "dBClusterParameterGroupName"]
+     else [] end) as $keys
+  | ([$keys[] as $key | $p[$key] | select(. != null)
+       | select(if $key == "desiredCount" or $key == "allocatedStorage" or $key == "maxAllocatedStorage" then
+                  type == "number"
+                elif $key == "forceNewDeployment" or $key == "applyImmediately" then
+                  type == "boolean"
+                else type == "string" and test("^[A-Za-z0-9_./:-]{1,160}$")
+                end)
+       | "\($key)=\(.)"]
+     + (if $name == "CreateInvalidation" then
+          [($p.invalidationBatch.paths.items // []) | select(type == "array") | "paths=\(length)"]
+        else [] end)
+     + (if ($name == "ModifyDBCluster" and ($p.serverlessV2ScalingConfiguration | type == "object")) then
+          [$p.serverlessV2ScalingConfiguration | to_entries[]
+           | select(.key == "minCapacity" or .key == "maxCapacity")
+           | select(.value | type == "number") | "\(.key)=\(.value)"]
+        else [] end)) | join(" ");
+def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | gsub("\\s+"; " ");
+# Classify diagnostic prose without printing it. Messages can include data
+# supplied by users, even when the underlying event comes from AWS.
+def diagnostic($fallback):
+  (. // "") as $text
+  | if $text | test("circuit breaker"; "i") then "Circuit breaker"
+    elif $text | test("failover"; "i") then "Failover"
+    elif $text | test("restart|reboot"; "i") then "Restart or reboot"
+    elif $text | test("roll.?back"; "i") then "Rollback"
+    elif $text | test("timeout|timed out"; "i") then "Timeout"
+    elif $text | test("access denied"; "i") then "Access denied"
+    elif $text | test("abort"; "i") then "Aborted"
+    elif $text | test("fail|error"; "i") then "Failure"
+    elif $text | test("maintenance"; "i") then "Maintenance"
+    else $fallback end;
+# GitHub run URLs are external input. Reject controls, credentials, other hosts
+# and non-run paths rather than trying to repair a potentially hostile URL.
+def run_url:
+  if type == "string" and (test("[\u0000-\u0020\u007f-\u009f]") | not)
+     and test("^https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$")
+  then . else "-" end;
+def console($service; $region):
+  "https://console.aws.amazon.com/" + $service
+  + (if $service == "ecs/v2" then "" else "/home" end)
+  + "?region=" + ($region | @uri);
+def row($t; $source; $what; $status; $details; $summary; $url):
+  [$t, ($t | strftime("%Y-%m-%d %H:%M")), $source, $what, $status, $details,
+   ($summary + (if ($details | contains("status observed after cutoff")) then " [after cutoff*]" else "" end)), $url]
+  | map(clean | ltrimstr(" ") | rtrimstr(" ")
+        | if . == "" or . == "null" then "-" else . end)
+  | @tsv;
+'
+
+# Kill descendants too: pagination and retries must not outlive a timeout.
+kill_tree() {
+  local pid="$1" child
+  # Stop the parent first, so reaping a killed sleep cannot fire the watchdog
+  # during cleanup, and an external command cannot spawn more descendants.
+  kill -STOP "$pid" 2>/dev/null || return 0
+  for child in $(ps -eo pid=,ppid= | awk -v parent="$pid" '$2 == parent {print $1}'); do
+    kill_tree "$child"
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# Portable watchdog. Each request has 30 seconds, including pagination/retries.
+bounded() {
+  local command_pid timer_pid result=0
+  "$@" &
+  command_pid=$!
+  (
+    sleep 30 &
+    wait "$!"
+    echo "request timed out after 30 seconds" >&2
+    kill_tree "$command_pid"
+  ) &
+  timer_pid=$!
+  wait "$command_pid" || result=$?
+  kill_tree "$timer_pid"
+  wait "$timer_pid" 2>/dev/null || true
+  return "$result"
+}
+
+# Four workers per source, compatible with macOS Bash 3.2 (no wait -n).
+wait_batch() {
+  local pid
+  [[ "${#workers[@]}" -gt 0 ]] || return 0
+  for pid in "${workers[@]}"; do wait "$pid" || true; done
+  workers=()
+}
+
+valid_json() {
+  local source="$1" file="$2" shape="$3"
+  if ! jq -e "$shape" "$file" >/dev/null 2>&1; then
+    warn "$source: malformed response or parse failure"
+    return 1
+  fi
+  echo ok >> "$workdir/$source.ok"
+}
+
+# Each warning is one short write, so sources that run at the same time can
+# append to the same file safely.
+warn() {
+  echo "$*" >> "$workdir/warnings"
+}
+
+# Never print raw CLI errors. They can include principals, URLs or payloads.
+error_category() {
+  local file="$1"
+  if grep -Fq 'request timed out after 30 seconds' "$file"; then
+    echo 'request timed out after 30 seconds'
+  elif grep -Eq 'AccessDenied|UnauthorizedOperation|HTTP 403' "$file"; then
+    echo 'AccessDenied'
+  elif grep -Eq 'ExpiredToken|InvalidClientTokenId' "$file"; then
+    echo 'expired or invalid credentials'
+  elif grep -Eq 'Throttling|Rate exceeded|HTTP 429' "$file"; then
+    echo 'rate limited'
+  elif grep -Eq 'HTTP 5[0-9][0-9]' "$file"; then
+    echo 'server error'
+  else
+    echo 'request or response processing failed'
+  fi
+}
+
+# github: runs of deploy-to-<env>.yml in each repository. Every deployable
+# trade-tariff repository uses this file name, so the command finds the
+# repositories at run time and does not keep a list.
+github_runs() {
+  local repo="$1" file="$2" out="$3"
+
+  if ! bounded gh api --method=GET --paginate --slurp \
+      "repos/$github_org/$repo/actions/workflows/$file/runs?per_page=100&created=$github_lookback_iso..$now_iso" \
+      > "$out.json" 2> "$out.err"; then
+    # HTTP 404: the repository has no deploy workflow for this environment.
+    grep -q 'HTTP 404' "$out.err" || warn "github: could not read $repo/$file: $(error_category "$out.err")"
+    return 0
+  fi
+
+  valid_json github "$out.json" 'type == "array" and length > 0 and all(.[]; (.workflow_runs | type == "array") and (.total_count | type == "number"))' || return 0
+
+  # GitHub returns at most 1000 runs for a filtered list.
+  if ! jq -e '(map(.workflow_runs | length) | add // 0) >= (first.total_count // 0)' "$out.json" >/dev/null; then
+    warn "github: $repo/$file has more runs than GitHub returns. Deploys created before the window can be missing, such as re-runs of old deploys."
+  fi
+
+  # Keep a run that started by the cutoff if it is unfinished or its latest
+  # status change is after the window starts. An update after the cutoff must
+  # not hide an overlapping run. Label that status as a later observation.
+  # A production deploy that starts from a failed staging deploy has the
+  # conclusion "skipped". It changed nothing, so do not show it.
+  if ! jq -r --arg repo "$repo" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+    .[].workflow_runs[]
+    | select(((.run_started_at // .created_at) | epoch) <= $end)
+    | select(.conclusion != "skipped")
+    | select(.status != "completed" or (.updated_at | epoch) >= $since)
+    | ((.run_started_at // .created_at) | epoch) as $t
+    | (["sha=\(.head_sha[0:7])",
+        (if (.run_attempt // 1) > 1 then "attempt \(.run_attempt)" else empty end)] | join(" ")) as $summary
+    | row($t; "github"; ($repo | ltrimstr("trade-tariff-")); (.conclusion // .status);
+        ($summary + " activity=\(.updated_at | epoch | todate)" +
+          (if (.updated_at | epoch) > $end then
+             " (after cutoff); status observed after cutoff; historical status unavailable"
+           else "" end));
+        $summary;
+        (.html_url | run_url))
+  ' "$out.json" > "$out.tsv"; then
+    warn "github: could not read the runs of $repo/$file (parse failure)"
+    rm -f "$out.tsv"
+  fi
+}
+
+github_rows() {
+  local repos files repo file index=0
+  local workers=()
+
+  if ! command -v gh >/dev/null 2>&1; then
+    echo skipped > "$workdir/github.state"
+    warn "github: skipped. Install the GitHub CLI (gh)."
+    return
+  fi
+  if ! bounded gh auth status >/dev/null 2> "$workdir/github-auth.err"; then
+    echo skipped > "$workdir/github.state"
+    warn "github: skipped. gh is not logged in. Run: gh auth login ($(error_category "$workdir/github-auth.err"))."
+    return
+  fi
+
+  if ! bounded gh api --method=GET --paginate --slurp "orgs/$github_org/repos?per_page=100" > "$workdir/repos.json" 2> "$workdir/repos.err"; then
+    warn "github: repository discovery failed: $(error_category "$workdir/repos.err")"
+    return
+  fi
+  valid_json github "$workdir/repos.json" 'type == "array" and all(.[]; type == "array" and all(.[]; (.name | type == "string") and (.archived | type == "boolean")))' || return 0
+  repos="$(jq -r '.[][] | select(.archived | not) | .name' "$workdir/repos.json")"
+
+  files=("deploy-to-$environment.yml")
+  [[ "$environment" == "development" ]] && files+=("deploy-to-development-full.yml")
+
+  for repo in $repos; do
+    for file in "${files[@]}"; do
+      index=$((index + 1))
+      github_runs "$repo" "$file" "$workdir/github-$index" &
+      workers+=("$!")
+      if [[ "${#workers[@]}" -eq 4 ]]; then wait_batch; fi
+    done
+  done
+  wait_batch
+  cat /dev/null "$workdir"/github-*.tsv
+}
+
+# Read the task definitions of up to 20 service revisions of one service.
+# AWS rejects a call with revisions of more than one service. If the call
+# fails, the deployments still show, with "task definition unknown".
+describe_revisions() {
+  local out="$1"
+  shift
+  if ! bounded aws ecs describe-service-revisions --service-revision-arns "$@" \
+    --region "$region" --output json > "$out.raw" 2> "$out.err"; then
+    warn "ecs: could not read task definitions: $(error_category "$out.err")"
+  elif valid_json ecs "$out.raw" '(.serviceRevisions | type == "array") and all(.serviceRevisions[]; (.serviceRevisionArn | type == "string") and (.taskDefinition | type == "string")) and ((.failures // []) | length == 0)'; then
+    mv "$out.raw" "$out.json"
+  fi
+}
+
+# The deployments of one service, newest first, and their task definitions.
+# The AWS CLI does not page through list-service-deployments, so follow
+# nextToken here, up to 5 pages. A service normally has about 20 deployments
+# in 7 days, so 1 page is usual.
+service_deployments() {
+  local arn="$1" index="$2" page=1 token="" batch=0
+  local args revisions
+  local out="$workdir/ecs-$index"
+
+  while :; do
+    args=(--cluster "$cluster" --service "$arn" --created-at "{\"after\":\"$ecs_lookback_iso\",\"before\":\"$now_iso\"}"
+      --max-results 100 --region "$region" --output json)
+    [[ -n "$token" ]] && args+=(--next-token "$token")
+    if ! bounded aws ecs list-service-deployments "${args[@]}" > "$out-$page.raw" 2> "$out-$page.err"; then
+      warn "ecs: could not read the deployments of ${arn##*/}: $(error_category "$out-$page.err")"
+      break
+    fi
+    valid_json ecs "$out-$page.raw" '(.serviceDeployments | type == "array")' || break
+    mv "$out-$page.raw" "$out-$page.json"
+    token="$(jq -r '.nextToken // empty' "$out-$page.json")"
+    [[ -z "$token" ]] && break
+    if [[ "$page" -eq 5 ]]; then
+      warn "ecs: ${arn##*/} has more deployments than the command reads (5 pages). Some older deploys are not shown."
+      break
+    fi
+    page=$((page + 1))
+  done
+
+  # The deployment has the service revision only. The revision has the task
+  # definition, which shows if the deploy was a rollback to an old revision.
+  # Read only the revisions of deployments that show, 20 at a time.
+  revisions=()
+  while IFS= read -r arn; do
+    revisions+=("$arn")
+    if [[ "${#revisions[@]}" -eq 20 ]]; then
+      batch=$((batch + 1))
+      describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
+      revisions=()
+    fi
+  done < <(cat /dev/null "$out"-[0-9]*.json \
+    | jq -r --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+        .serviceDeployments[]
+        | select(active($since; $end))
+        | .targetServiceRevisionArn // empty
+      ' | sort -u)
+  if [[ "${#revisions[@]}" -gt 0 ]]; then
+    batch=$((batch + 1))
+    describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
+  fi
+}
+
+# ecs: service deployments in the cluster. These include deploys from GitHub
+# and changes from a laptop, such as force-new-deployment or a rollback.
+ecs_rows() {
+  local service_arns arn index=0
+  local workers=()
+
+  if ! bounded aws ecs list-services --cluster "$cluster" --region "$region" --output json > "$workdir/services.json" 2> "$workdir/services.err"; then
+    warn "ecs: service discovery failed: $(error_category "$workdir/services.err")"
+    return
+  fi
+  valid_json ecs "$workdir/services.json" '(.serviceArns | type == "array") and all(.serviceArns[]; type == "string")' || return 0
+  service_arns="$(jq -r '.serviceArns[]' "$workdir/services.json")"
+
+  for arn in $service_arns; do
+    index=$((index + 1))
+    service_deployments "$arn" "$index" &
+    workers+=("$!")
+    if [[ "${#workers[@]}" -eq 4 ]]; then wait_batch; fi
+  done
+  wait_batch
+
+  cat /dev/null "$workdir"/revisions-*.json > "$workdir/revisions.json"
+  cat /dev/null "$workdir"/ecs-*.json | jq -r \
+    --slurpfile revisions "$workdir/revisions.json" \
+    --arg region "$region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+      ([$revisions[].serviceRevisions[]? | {(.serviceRevisionArn): (.taskDefinition | split("/") | last)}]
+        | add // {}) as $task_definitions
+      | .serviceDeployments[]
+      | select(active($since; $end))
+      | ((.startedAt // .createdAt) | epoch) as $t
+      | row($t; "ecs"; (.serviceArn | split("/") | last); .status;
+          ([($task_definitions[.targetServiceRevisionArn // ""] // "task definition unknown"),
+            (.statusReason | diagnostic("")),
+            "started=\((.startedAt // .createdAt) | epoch | todate)",
+            (if .finishedAt != null then
+               "finished=\(.finishedAt | epoch | todate)" +
+               (if (.finishedAt | epoch) > $end then
+                  " (after cutoff); status observed after cutoff; historical status unavailable"
+                else "" end)
+             else empty end)]
+            | map(select(. != "")) | join(" - "));
+          ([$task_definitions[.targetServiceRevisionArn // ""] // "task definition unknown",
+            (.statusReason | diagnostic(""))] | map(select(. != "")) | join(" - "));
+          console("ecs/v2"; $region))
+    '
+}
+
+# rds: events for the database clusters, instances and parameter groups.
+# Snapshot events happen every day, and log rotation events happen many times
+# each hour. They do not cause incidents, so hide them.
+# Send the end time too: the API documents a default window of 60 minutes.
+rds_rows() {
+  bounded aws rds describe-events --start-time "$since_iso" --end-time "$now_iso" \
+    --region "$region" --output json > "$workdir/rds.json" || return 1
+  valid_json rds "$workdir/rds.json" '(.Events | type == "array")' || return 0
+  jq -r --arg region "$region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+      .Events[]
+      | select(.SourceType != "db-snapshot" and .SourceType != "db-cluster-snapshot")
+      | select(.Message | test("log_rotation_size") | not)
+      | (.Date | epoch) as $t
+      | select($t >= $since)
+      | select($t <= $end)
+      | (.Message | diagnostic("RDS event")) as $summary
+      | row($t; "rds"; .SourceIdentifier; ((.EventCategories // []) | join(",")); $summary;
+          $summary; (console("rds"; $region) + "#events:"))
+    ' "$workdir/rds.json"
+}
+
+# cloudtrail: manual and automated changes that can cause an incident.
+#
+# CloudTrail event history is free, but AWS limits it to about 2 lookups each
+# second for the whole account, and everyone shares that limit. A lookup of
+# all write calls does not work: in production, 200 write events cover less
+# than 1 hour, and most are Cognito, CloudWatch Logs and AWS Config. A lookup
+# of one service does not work either: almost all of its events are reads.
+#
+# So look up each event name below, one at a time. CloudTrail filters on the
+# event name, so each lookup is normally one call with few events: 21 calls.
+# Events of CloudFront, WAF for CloudFront and Route 53 are in us-east-1.
+cloudtrail_events() {
+  cat <<EVENTS
+$region ModifyDBCluster
+$region ModifyDBInstance
+$region RebootDBInstance
+$region FailoverDBCluster
+$region ModifyDBClusterParameterGroup
+$region ModifyDBParameterGroup
+$region RestoreDBClusterToPointInTime
+$region UpdateService
+$region DeleteService
+$region ExecuteCommand
+$region ModifyReplicationGroup
+$region UpdateDomainConfig
+$region ModifyListener
+$region ModifyRule
+$region PutSecretValue
+$region UpdateSecret
+us-east-1 UpdateDistribution
+us-east-1 CreateInvalidation
+us-east-1 UpdateWebACL
+us-east-1 UpdateIPSet
+us-east-1 ChangeResourceRecordSets
+EVENTS
+}
+
+cloudtrail_rows() {
+  local lookup_region event_name out index=0
+
+  while read -r lookup_region event_name; do
+    index=$((index + 1))
+    out="$workdir/cloudtrail-$index.json"
+    # A failed lookup, for example when CloudTrail throttles it, gives a
+    # warning. The lookups of the other event names still run.
+    if ! bounded aws cloudtrail lookup-events \
+        --lookup-attributes "AttributeKey=EventName,AttributeValue=$event_name" \
+        --start-time "$since_iso" --max-items 50 --end-time "$now_iso" \
+        --region "$lookup_region" --output json > "$out" 2> "$out.err"; then
+      warn "cloudtrail: could not look up $event_name in $lookup_region: $(error_category "$out.err")"
+      continue
+    fi
+
+    valid_json cloudtrail "$out" '(.Events | type == "array") and all(.Events[]; ((.CloudTrailEvent // "{}") | fromjson | type == "object"))' || continue
+
+    if jq -e '.NextToken' "$out" >/dev/null; then
+      warn "cloudtrail: more than 50 $event_name events. Showing the events after $(
+        jq -r "$jq_lib"'[.Events[].EventTime | epoch] | min | strftime("%Y-%m-%d %H:%M")' "$out"
+      ) UTC only. Use a shorter --since to see all of them."
+    fi
+
+    # A resource name can be a long ARN. Show the resource part, after the
+    # 5th ":", and of that only the part after the last "/". For example
+    # cluster:postgres-aurora-production, backend-uk or backend-uk-123:1969.
+    if ! jq -r --arg region "$lookup_region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+      .Events[]
+      # ECS changes Route 53 each time a task starts, to register the task in
+      # Cloud Map. These are not DNS changes by a person, so hide them.
+      | select(.Username != "ecs-service-discovery-provisioning")
+      | (.EventTime | epoch) as $t
+      | select($t >= $since)
+      | select($t <= $end)
+      | ((.CloudTrailEvent // "{}") | fromjson) as $event
+      | ([((.Resources // [])
+            | map(.ResourceName | if startswith("arn:") then split(":")[5:] | join(":") | split("/") | last else . end)
+            | unique | join(" ")), ($event | safe_details)]
+          | map(select(. != "")) | join(" ")) as $summary
+      | row($t; "cloudtrail"; "\(.EventSource | split(".") | first) \(.EventName)";
+          ($event.errorCode // "accepted");
+          ([$summary, "region=\($region)",
+            (if ($event.eventID // .EventId) != null then "eventID=\($event.eventID // .EventId)" else empty end)]
+            | map(select(. != "")) | join(" "));
+          $summary;
+          (console("cloudtrailv2"; $region) + "#/events"))
+    ' "$out" > "$out.tsv"; then
+      warn "cloudtrail: could not parse $event_name events"
+      rm -f "$out.tsv"
+    fi
+    [[ ! -f "$out.tsv" ]] || cat "$out.tsv"
+  done < <(cloudtrail_events)
+}
+
+# Check the AWS session before the AWS sources run. A session for the wrong
+# account would give results for the wrong environment with no error.
+aws_ready() {
+  local actual
+
+  if ! command -v aws >/dev/null 2>&1; then
+    warn "ecs, rds, cloudtrail: skipped. Install the AWS CLI."
+    return 1
+  fi
+  if ! actual="$(bounded aws sts get-caller-identity --region "$region" --query Account --output text 2> "$workdir/sts.err")"; then
+    warn "ecs, rds, cloudtrail: skipped. AWS credentials do not work ($(error_category "$workdir/sts.err")). Check AWS_PROFILE, or run: aws sso login"
+    return 1
+  fi
+  if [[ ! "$actual" =~ ^[0-9]{12}$ ]]; then
+    warn "ecs, rds, cloudtrail: skipped. Could not verify the AWS account. Check AWS_PROFILE."
+    return 1
+  fi
+  if [[ "$actual" != "$account_id" ]]; then
+    warn "ecs, rds, cloudtrail: skipped. AWS credentials are for account $actual, but $environment is account $account_id. Set AWS_PROFILE for $environment."
+    return 1
+  fi
+}
+
+# The sources run at the same time. Each source prints its rows to its own
+# file, because lines from processes that write to one file can mix. A source
+# that fails gives a warning, and the other sources still show.
+sources=(github)
+if aws_ready; then
+  sources+=(ecs rds cloudtrail)
+else
+  for source in ecs rds cloudtrail; do echo skipped > "$workdir/$source.state"; done
+fi
+
+pids=()
+for source in "${sources[@]}"; do
+  "${source}_rows" > "$workdir/rows-$source.tsv" 2> "$workdir/$source.err" &
+  pids+=("$!")
+done
+for index in "${!sources[@]}"; do
+  if ! wait "${pids[$index]}"; then
+    warn "${sources[$index]}: failed: $(error_category "$workdir/${sources[$index]}.err")"
+  fi
+done
+cat /dev/null "$workdir"/rows-*.tsv > "$workdir/rows.tsv"
+
+now_text="$(jq -nr --argjson t "$now_epoch" '$t | strftime("%Y-%m-%d %H:%M")')"
+since_text="$(jq -nr --argjson t "$since_epoch" '$t | strftime("%Y-%m-%d %H:%M")')"
+echo "Changes to $environment from $since_text to $now_text UTC (last $since)"
+[[ "$verbose" -eq 0 ]] || echo "Fixed window: $since_iso to $now_iso"
+echo
+
+echo "Source summary (matching events; complete means supported queries completed):"
+for source in github ecs rds cloudtrail; do
+  state=complete
+  reason=""
+  count=0
+  [[ ! -f "$workdir/rows-$source.tsv" ]] || count="$(wc -l < "$workdir/rows-$source.tsv" | tr -d ' ')"
+  if [[ -f "$workdir/$source.state" ]]; then
+    state="$(< "$workdir/$source.state")"
+  elif grep -q "^$source:" "$workdir/warnings" 2>/dev/null; then
+    state=unavailable
+    [[ ! -s "$workdir/$source.ok" ]] || state=partial
+  fi
+  if [[ "$state" != complete ]]; then
+    reason="$(grep -m 1 -E "^($source:|ecs, rds, cloudtrail:)" "$workdir/warnings" || true)"
+  fi
+  echo "$state" > "$workdir/$source.coverage"
+  if [[ "$verbose" -eq 0 ]]; then reason=""; fi
+  printf '  %-10s %-11s %s events%s\n' "$source" "$state" "$count" "${reason:+ - $reason}" \
+    | jq -Rr 'gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; " ")'
+done
+echo
+echo "Timeline (newest first; deployments can start before the window):"
+
+# Colour the status only on a terminal. NO_COLOR turns colour off and
+# CLICOLOR_FORCE turns it on, as in other command line tools.
+colour=0
+if [[ -z "${NO_COLOR:-}" ]] && { [[ -t 1 ]] || [[ -n "${CLICOLOR_FORCE:-}" ]]; }; then
+  colour=1
+fi
+
+# OSC 8 support is independent of colour support. Inline URLs make each row
+# about 90 characters longer, so use OSC 8 on any interactive terminal. A
+# terminal without OSC 8 support ignores the codes and shows the plain text.
+osc=0
+if [[ "$hyperlinks" == always ]]; then
+  osc=1
+elif [[ "$hyperlinks" == auto && -t 1 && "${TERM:-dumb}" != dumb ]]; then
+  osc=1
+fi
+
+if [[ -s "$workdir/rows.tsv" ]]; then
+  # Print the table in two passes. The first pass finds the width of each
+  # column, so a long value, such as an RDS identifier, does not push the
+  # next columns to the right. The usual widths are the minimum.
+  # The status is padded before it gets its colour, because the colour codes
+  # have no width on the screen.
+  sort -t $'\t' -k1,1nr "$workdir/rows.tsv" \
+    | awk -F '\t' -v colour="$colour" -v verbose="$verbose" -v osc="$osc" -v w3=10 -v w4=32 -v w5=20 '
+        function pad(text, width) { return sprintf("%-" width "s", text) }
+        function paint(text, source, status,    s) {
+          if (!colour) return text
+          s = tolower(status)
+          if (s ~ /fail|rollback|timed_out|error/ || (source == "cloudtrail" && s != "accepted"))
+            return "\033[31m" text "\033[0m"
+          if (s ~ /progress|pending|queued|waiting|requested|cancelled|stopped/)
+            return "\033[33m" text "\033[0m"
+          if (s == "success" || s == "successful" || s == "accepted")
+            return "\033[32m" text "\033[0m"
+          return text
+        }
+        function linked_text(text, url) {
+          if (url == "-") return text " [evidence unavailable]"
+          if (osc) return "\033]8;;" url "\033\\" text "\033]8;;\033\\"
+          return text " " url
+        }
+        {
+          rows[NR] = $0
+          if (length($3) > w3) w3 = length($3)
+          if (length($4) > w4) w4 = length($4)
+          if (length($5) > w5) w5 = length($5)
+        }
+        END {
+          printf "%s  %s  %s  %s  %s\n", pad("TIME (UTC)", 16), pad("SOURCE", w3),
+            pad("WHAT", w4), pad("STATUS", w5), (verbose ? "DETAILS" : "SUMMARY")
+          for (i = 1; i <= NR; i++) {
+            split(rows[i], f, "\t")
+            printf "%s  %s  %s  %s  %s\n", pad(f[2], 16), pad(f[3], w3), pad(f[4], w4),
+              paint(pad(f[5], w5), f[3], f[5]), linked_text((verbose ? f[6] : f[7]), f[8])
+          }
+        }
+      '
+else
+  echo "No matching changes were found in the available sources."
+fi
+
+cat <<'LEGEND'
+
+accepted = request accepted, not completed. [after cutoff*] = later status;
+historical status at the cutoff is unavailable. Use --verbose for safe details.
+LEGEND
+
+echo
+echo "Manual checks (this report does not identify a root cause):"
+for source in github ecs rds cloudtrail; do
+  [[ "$(< "$workdir/$source.coverage")" == complete ]] && continue
+  case "$source" in
+    github) echo "- GitHub: check login/access and repository Actions for the fixed window: https://github.com/$github_org" ;;
+    ecs) echo "- ECS: check missing deployments/task definitions in the selected cluster > Services > Deployments: https://console.aws.amazon.com/ecs/v2?region=$region" ;;
+    rds) echo "- RDS: check Events and pending modifications: https://console.aws.amazon.com/rds/home?region=$region#events:" ;;
+    cloudtrail) echo "- CloudTrail: check failed/truncated lookups in Event history (eu-west-2 and us-east-1 for global services): https://console.aws.amazon.com/cloudtrailv2/home?region=$region#/events and https://console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events" ;;
+  esac
+done
+echo "- Always check actual job activity, SQL and selected history. No matches does not prove no changes."
+echo "- Coverage is limited to supported queries; complete does not mean all changes are covered."
+echo "- Incident Triage Playbook: https://transformuk.atlassian.net/wiki/spaces/HO/pages/22703636484/Incident+Triage+Playbook"
+
+if [[ "$verbose" -eq 1 ]]; then
+cat <<'FOLLOWUP'
+
+Full coverage notes:
+- GitHub: check repository Actions for unrecognised workflow names. Only the
+  named deploy workflows are queried, including at most 1000 runs each and
+  30 days of pre-window creation history. On partial/unavailable/skipped data,
+  check login/access and the Actions run history for the fixed window.
+- ECS: check the selected cluster > Services > Deployments in the AWS console.
+  History starts 7 days before the window and stops at 5 pages per service.
+  Check older active deployments and missing task definitions there.
+- RDS: check Events and pending modifications in the AWS console for missing
+  history. Check database logs and Performance Insights for SQL/query changes,
+  connection usage and database, role and server connection limits.
+- Check actual Sidekiq and tariff sync activity in application/job logs and
+  job dashboards. A deployment or accepted API request does not prove a job ran.
+- CloudTrail: accepted means request accepted, not change completed. Only 21
+  selected event names are queried, at most 50 events each. Use Event history
+  for failed/truncated lookups and other write events in the fixed window.
+  Use eu-west-2, and us-east-1 for CloudFront, global WAF and Route 53.
+  Check RDS capacity/apply timing and ECS service state to confirm outcomes.
+  SQL inside the database is not covered. Request details exclude secret
+  contents, ECS command strings, and individual invalidation paths. Allowed
+  values are capped at 160 characters.
+FOLLOWUP
+fi
+
+if [[ -s "$workdir/warnings" ]]; then
+  echo >&2
+  if [[ "$verbose" -eq 1 ]]; then
+    sort "$workdir/warnings" | jq -Rr 'gsub("[\u0000-\u001f\u007f-\u009f]"; " ")' >&2
+  else
+    echo "Incomplete coverage. See source summary and manual checks; --verbose shows warning details." >&2
+  fi
+  exit 1
+fi

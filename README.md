@@ -392,3 +392,51 @@ FPO_API_KEY_PRODUCTION=KEY ./bin/healthcheck production   # also checks FPO sear
 Replace `KEY` with the FPO search API key. An FPO API key works in one environment only, so each environment has its own variable: `FPO_API_KEY_DEVELOPMENT`, `FPO_API_KEY_STAGING` or `FPO_API_KEY_PRODUCTION`. The command sends each key only to its own environment. If an environment has no key, the command skips its FPO search check.
 
 The command exits with 1 if any check fails. A failed row shows the CloudFront `x-cache` header when there is one. `Hit from cloudfront` means CloudFront cached an error.
+
+### 7. `bin/recent-changes`
+
+Lists what changed in one environment in a recent time window, as one timeline in UTC, newest first. Use it in the first minutes of an incident, together with `bin/healthcheck`, to answer "what changed?". See step 1 of the [Incident Triage Playbook](https://transformuk.atlassian.net/wiki/spaces/HO/pages/22703636484/Incident+Triage+Playbook).
+
+The command only reads. It shows:
+
+- `github`: runs of `deploy-to-<env>.yml` in non-archived `trade-tariff` repositories visible to `gh`, including Terraform. Development also checks `deploy-to-development-full.yml`.
+- `ecs`: ECS service deployments, including a manual `--force-new-deployment` or rollback.
+- `rds`: RDS events, such as reboots, failovers, maintenance and parameter changes.
+- `cloudtrail`: changes to RDS, ECS, ElastiCache, OpenSearch, load balancers, secrets, CloudFront, WAF and Route 53. For example `ModifyDBCluster`, `UpdateService` or `ExecuteCommand`. AWS limits CloudTrail lookups for the whole account, so the command looks up 21 event names, one at a time, and reads at most 50 events of each. If there are more, it tells you the time of the oldest event it read.
+
+The report shows the environment and a fixed UTC start and end time. All queries and local filters use the same end time. A source summary precedes the timeline. For each source, it shows the matching event count and one coverage status:
+
+- `complete`: the supported queries completed. This does not mean that all possible changes are covered.
+- `partial`: some queries completed, but a request failed, timed out, returned malformed data or reached a history limit.
+- `unavailable`: the source returned no usable query results.
+- `skipped`: the required tool or credentials were not available, or the AWS account did not match.
+
+The default timeline shows a short summary with an evidence link. GitHub deploys show the short commit SHA and, for re-runs, the attempt number. ECS and RDS messages are reduced to categories such as `Circuit breaker` or `Restart or reboot`. `--verbose` adds timestamps, warning categories and coverage notes. Neither mode prints actor names, commit messages or raw diagnostic text. Follow the evidence link if you need that information. An empty timeline says that no matching changes were found in the available sources. It does not prove that nothing changed.
+
+A change shows if it was active in the window. TIME is when it started, so a deploy that started before the window and ended in it shows an earlier time. A re-run deploy shows the start of its latest attempt. GitHub details show the latest activity time. ECS details show the start time and the finish time when AWS provides it. Deployments that start by the cutoff remain visible if they overlap the window, even if they finish or receive a GitHub update after the cutoff. The compact report marks these later statuses with `[after cutoff*]`. The verbose report labels the later timestamps and status observations in full. They do not show the historical status at the cutoff. GitHub discovery includes runs created up to 30 days before the window. ECS discovery includes deployments created up to 7 days before the window, with at most 5 pages per service.
+
+CloudTrail `accepted` means that AWS accepted the request, not that the change completed. Request details use an explicit allowlist. They can include an ECS task definition, desired count and force-new-deployment flag, RDS apply timing and capacity, or the number of CloudFront invalidation paths. The report does not print full request payloads, secret contents, ECS command strings or the paths themselves. Allowed values are limited to 160 characters.
+
+Each `gh` or `aws` invocation has a 30-second deadline, including retries and pagination. GitHub and ECS each run at most four repository or service workers at a time. This works with macOS and Linux Bash and does not need GNU `timeout`. Available results remain visible if another request fails. Exit 0 means that all supported queries completed. Exit 1 means that a source was skipped, failed or incomplete, or that a required tool was missing. Exit 2 means that the arguments were invalid. `TRACE` does not trace the queries or their results.
+
+The report ends with manual checks for sources with partial, unavailable or skipped coverage. Each check gives a relevant history or console location. One reminder always covers job activity, SQL and selected history. The report also links to the incident playbook. Use `--verbose` for all coverage notes, including unrecognised workflow names, history limits, database connection use and job checks. CloudTrail covers selected API events only. The report does not identify a root cause or take recovery actions.
+
+GitHub evidence uses the returned run URL after validation. AWS evidence uses region-specific console or history pages, not exact event links. The ECS link opens the console at `https://console.aws.amazon.com/ecs/v2`. Select the cluster, then **Services > Deployments**. CloudTrail evidence keeps the lookup region, including `us-east-1` for global services. The verbose report also keeps `eventID` when present. External terminal controls are removed from displayed fields and warnings. URL components are validated or encoded. Unsafe or missing run URLs leave the summary or details as plain text with an `[evidence unavailable]` marker.
+
+Use `--hyperlinks auto|always|never` to control evidence links. The default `auto` makes the summary or verbose details text clickable with OSC 8 when stdout is an interactive terminal and `TERM` is not `dumb`. A terminal without OSC 8 support ignores the codes and shows plain text. If your terminal shows the codes or does not make the links clickable, use `never`. Pipes and logs get plain text followed by the full URL inline on each row. `always` forces OSC 8, including in pipes. `never` always appends the URL inline. There are no numbered references or separate URL section. Hyperlink detection is separate from colour detection. `CLICOLOR_FORCE` does not enable hyperlinks, and `NO_COLOR` does not disable them.
+
+On a terminal, the STATUS column has colours: red for a failed or rolled back change, yellow for an unfinished change and green for a successful change. Set `CLICOLOR_FORCE=1` to show colours in a pipe, or `NO_COLOR=1` to turn them off.
+
+The `ecs`, `rds` and `cloudtrail` sources need AWS credentials for the account of the environment. If the credentials are missing, expired or for a different account, the command shows the GitHub deploys, writes a warning and exits with 1. SQL changes inside the database, such as `ALTER DATABASE`, are not in CloudTrail. The command needs `jq`.
+
+**Usage:**
+
+Use `-s` or `--since` for a window such as `30m`, `2h` or `1d`, up to 14 days. Use `-h` or `--help` for all options.
+
+```bash
+./bin/recent-changes                      # production, last 2 hours
+./bin/recent-changes staging --since 30m
+./bin/recent-changes --verbose             # full safe details and coverage notes
+./bin/recent-changes --hyperlinks never    # plain text with inline URLs
+AWS_PROFILE=production ./bin/recent-changes production --since 1d
+```
