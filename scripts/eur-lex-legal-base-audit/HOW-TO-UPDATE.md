@@ -60,12 +60,19 @@ npx playwright install chromium
 The audit only finds legal bases that are in your local database. Old data
 means missing rows. Skip this step if you loaded a dump in the last week.
 
-1. Ask the team for the production dump URL and login. **Never write them in
-   this repo: it is public.**
+1. Sign in to AWS with your own login and the production read-only access.
+   This role can read the latest dump only:
+
+   ```bash
+   aws sso login --profile <prod-readonly-profile>
+   export AWS_PROFILE=<prod-readonly-profile>
+   ```
+
 2. Check the dump is a full one. It should be a few GB:
 
    ```bash
-   curl -sI -u "$DUMP_USER:$DUMP_PASSWORD" "$DUMP_URL" | grep -i content-length
+   aws s3api head-object --bucket trade-tariff-database-backups-382373577178 \
+     --key tariff-merged-production.sql.gz --query ContentLength
    ```
 
 3. Stop everything that uses `tariff_development`: the backend, Sidekiq,
@@ -75,8 +82,11 @@ means missing rows. Skip this step if you loaded a dump in the last week.
 
    ```bash
    docker exec -i postgres psql -U postgres -c "DROP DATABASE tariff_development" -c "CREATE DATABASE tariff_development"
-   curl -sS --fail -u "$DUMP_USER:$DUMP_PASSWORD" "$DUMP_URL" | gunzip | docker exec -i postgres psql -U postgres -q tariff_development
+   aws s3 cp s3://trade-tariff-database-backups-382373577178/tariff-merged-production.sql.gz - | gunzip | docker exec -i postgres psql -U postgres -q tariff_development
    ```
+
+   This streams the dump, so no copy stays on your disk. Do not share the
+   dump or the database.
 
 5. Start the things you stopped again.
 
