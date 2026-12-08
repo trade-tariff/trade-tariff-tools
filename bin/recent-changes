@@ -77,7 +77,8 @@ Outputs:
   shared collection budget. Progress goes to stderr. GitHub and ECS each use
   at most four workers. The UTC cutoff is captured once, before any queries.
   Deployment outcomes and timestamps after the cutoff are labelled as later
-  observations. Historical status at the cutoff is unavailable.
+  observations. ECS rows with unknown stop or rollback timing remain visible
+  and are marked [timing unknown]. Historical status at the cutoff is unavailable.
   Warnings about skipped, failed or incomplete sources go to stderr.
 
 Exit codes:
@@ -216,17 +217,24 @@ def epoch:
               * (if .sign == "+" then 1 else -1 end)
          end)
   end;
-# active: an ECS deployment must start by the cutoff and be created in the
-# window, finish after the window starts (even after the cutoff), or have an
-# unfinished status. A stopped deployment can have no finishedAt, so a missing
-# finishedAt alone does not mean it is active.
+def rollback_status: (.status // "") | startswith("ROLLBACK_");
+def deployment_needs_details($end):
+  (((.startedAt // .createdAt) | epoch) <= $end)
+  and (.status == "STOPPED" or rollback_status);
+def deployment_timing_unknown:
+  (.status == "STOPPED" and .stoppedAt == null)
+  or (rollback_status and .updatedAt == null);
+def deployment_later_activity:
+  [.finishedAt, .stoppedAt, .updatedAt, .rollbackStartedAt] | map(select(. != null) | epoch) | max;
+# Keep candidates with unknown stop or rollback timing, but label them rather
+# than claiming they were active. Use startedAt even if createdAt is older.
 def active($since; $end):
   (((.startedAt // .createdAt) | epoch) <= $end)
-  and (((.createdAt // .startedAt) | epoch) >= $since
-  or (if .finishedAt != null then (.finishedAt | epoch) >= $since
-      else [.status] | inside(["PENDING", "IN_PROGRESS", "STOP_REQUESTED",
-                               "ROLLBACK_REQUESTED", "ROLLBACK_IN_PROGRESS"])
-      end));
+  and ((((.startedAt // .createdAt) | epoch) >= $since)
+       or ((deployment_later_activity // 0) >= $since)
+       or deployment_timing_unknown
+       or ([.status] | inside(["PENDING", "IN_PROGRESS", "STOP_REQUESTED",
+                                "ROLLBACK_REQUESTED", "ROLLBACK_IN_PROGRESS"])));
 # Only these request fields can reach the report. Never render whole objects,
 # secret values, environment variables, user data or ExecuteCommand commands.
 def safe_details:
@@ -525,13 +533,41 @@ describe_revisions() {
   fi
 }
 
+# Fetch timestamps absent from the list API. Each request accepts 20 ARNs.
+describe_deployment_times() {
+  local out="$1" service="$2"
+  shift 2
+  if ! bounded aws ecs describe-service-deployments --service-deployment-arns "$@" \
+    --region "$region" --output json > "$out.raw" 2> "$out.err"; then
+    warn "ecs: could not read deployment timestamps for $service: $(error_category "$out.err")"
+  elif valid_json ecs "$out.raw" '(.serviceDeployments | type == "array") and ((.failures // []) | type == "array")'; then
+    jq "$jq_lib"'
+      def usable_time: . as $time | try (epoch | $time) catch null;
+      [.serviceDeployments[] | objects | select(.serviceDeploymentArn | type == "string") |
+       {key: .serviceDeploymentArn, value: {
+         status: (.status | strings // null),
+         stoppedAt: (.stoppedAt | usable_time),
+         updatedAt: (.updatedAt | usable_time),
+         rollbackStartedAt: ((.rollback | objects | .startedAt | usable_time) // null)
+       }}] | from_entries
+    ' "$out.raw" > "$out.json" || {
+      warn "ecs: could not parse deployment timestamps for $service"
+      return 0
+    }
+    if ! jq -e --args '($ARGS.positional - keys | length) == 0' "$@" < "$out.json" >/dev/null \
+        || ! jq -e '(.failures // []) | length == 0' "$out.raw" >/dev/null; then
+      warn "ecs: AWS returned incomplete deployment timestamps for $service"
+    fi
+  fi
+}
+
 # The deployments of one service, newest first, and their task definitions.
 # The AWS CLI does not page through list-service-deployments, so follow
 # nextToken here, up to 5 pages. A service normally has about 20 deployments
 # in 7 days, so 1 page is usual.
 service_deployments() {
-  local arn="$1" index="$2" page=1 token="" batch=0
-  local args revisions
+  local arn="$1" index="$2" page=1 token="" batch=0 detail_batch=0 deployment
+  local args revisions deployments=()
   local out="$workdir/ecs-$index"
 
   while :; do
@@ -553,9 +589,34 @@ service_deployments() {
     page=$((page + 1))
   done
 
-  # The deployment has the service revision only. The revision has the task
-  # definition, which shows if the deploy was a rollback to an old revision.
-  # Read only the revisions of deployments that show, 20 at a time.
+  while IFS= read -r deployment; do
+    deployments+=("$deployment")
+    if [[ "${#deployments[@]}" -eq 20 ]]; then
+      detail_batch=$((detail_batch + 1))
+      describe_deployment_times "$workdir/times-$index-$detail_batch" "${arn##*/}" "${deployments[@]}"
+      deployments=()
+    fi
+  done < <(cat /dev/null "$out"-[0-9]*.json | jq -r --argjson end "$now_epoch" "$jq_lib"'
+    .serviceDeployments[] | try (select(deployment_needs_details($end)) | .serviceDeploymentArn | strings) catch empty
+  ' | sort -u)
+  if [[ "${#deployments[@]}" -gt 0 ]]; then
+    detail_batch=$((detail_batch + 1))
+    describe_deployment_times "$workdir/times-$index-$detail_batch" "${arn##*/}" "${deployments[@]}"
+  fi
+
+  # Use the same enriched deployment records for revision lookup and rendering.
+  cat /dev/null "$workdir"/times-"$index"-*.json > "$out.times"
+  if ! cat /dev/null "$out"-[0-9]*.json | jq -c --slurpfile times "$out.times" '
+    ($times | add // {}) as $details | .serviceDeployments[]
+    | if type == "object" then
+        ($details[.serviceDeploymentArn // ""] // {} | with_entries(select(.value != null))) as $extra
+        | . + $extra
+      else . end
+  ' > "$out.records"; then
+    warn "ecs: could not finish enriching deployments for ${arn##*/}"
+  fi
+
+  # Read only the target revisions of deployments that show, 20 at a time.
   revisions=()
   while IFS= read -r arn; do
     revisions+=("$arn")
@@ -564,11 +625,9 @@ service_deployments() {
       describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
       revisions=()
     fi
-  done < <(cat /dev/null "$out"-[0-9]*.json \
-    | jq -r --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
-        .serviceDeployments[]
-        | try (select(active($since; $end)) | .targetServiceRevisionArn // empty) catch empty
-      ' | sort -u)
+  done < <(jq -r --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+        try (select(active($since; $end)) | .targetServiceRevisionArn // empty) catch empty
+      ' "$out.records" | sort -u)
   if [[ "${#revisions[@]}" -gt 0 ]]; then
     batch=$((batch + 1))
     describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
@@ -601,13 +660,14 @@ ecs_rows() {
   wait_batch
 
   cat /dev/null "$workdir"/revisions-*.json > "$workdir/revisions.json"
-  if ! cat /dev/null "$workdir"/ecs-*.json | jq -r \
+  if ! cat /dev/null "$workdir"/ecs-*.records | jq -r \
     --slurpfile revisions "$workdir/revisions.json" \
     --arg region "$region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
       ([$revisions[].serviceRevisions[]? | {(.serviceRevisionArn): (.taskDefinition | split("/") | last)}]
         | add // {}) as $task_definitions
-      | .serviceDeployments[]
       | checked_row(select(active($since; $end))
+      | (deployment_later_activity // 0) as $last
+      | (if deployment_timing_unknown then " [timing unknown]" else "" end) as $uncertain
       | ((.startedAt // .createdAt) | epoch) as $t
       # The target is what ECS tried to deploy, not what a rollback restored.
       | ($task_definitions[.targetServiceRevisionArn // ""]) as $target
@@ -618,17 +678,20 @@ ecs_rows() {
           ([$revision,
             (.statusReason | diagnostic("")),
             "started=\((.startedAt // .createdAt) | epoch | todate)",
-            (if .finishedAt != null then
-               "finished=\(.finishedAt | epoch | todate)" +
-               (if (.finishedAt | epoch) > $end then
-                  " (after cutoff); status observed after cutoff; historical status unavailable"
-                else "" end)
-             else empty end)]
-            | map(select(. != "")) | join(" - "));
-          ([$revision, (.statusReason | diagnostic(""))] | map(select(. != "")) | join(" - "));
+            (if .finishedAt != null then "finished=\(.finishedAt | epoch | todate)" +
+               (if (.finishedAt | epoch) > $end then " (after cutoff)" else "" end) else empty end),
+            (if .stoppedAt != null then "stopped=\(.stoppedAt | epoch | todate)" else empty end),
+            (if .updatedAt != null then "updated=\(.updatedAt | epoch | todate)" else empty end),
+            (if .rollbackStartedAt != null then "rollback started=\(.rollbackStartedAt | epoch | todate)" else empty end),
+            (if $last > $end then "status observed after cutoff; historical status unavailable" else empty end)]
+            | map(select(. != "")) | join(" - ") | . + $uncertain);
+          ([$revision, (.statusReason | diagnostic(""))] | map(select(. != "")) | join(" - ") | . + $uncertain);
           console("ecs/v2"; $region)))
     ' > "$workdir/ecs.parsed"; then
     warn 'ecs: could not finish parsing deployments'
+  fi
+  if grep -Fq '[timing unknown]' "$workdir/ecs.parsed"; then
+    warn 'ecs: stop or rollback timing unavailable; marked affected deployments [timing unknown]'
   fi
   report_rows ecs deployments "$workdir/ecs.parsed"
 }
@@ -897,8 +960,8 @@ fi
 
 cat <<'LEGEND'
 
-accepted = request accepted, not completed. [after cutoff*] = later status;
-historical status at the cutoff is unavailable. Use --verbose for safe details.
+accepted = request accepted, not completed. [after cutoff*] = later status.
+[timing unknown] = stop or rollback timing unavailable. Use --verbose for details.
 LEGEND
 
 echo

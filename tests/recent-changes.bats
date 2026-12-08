@@ -138,6 +138,9 @@ case "$1 $2" in
       fixture "$STUB/aws/deployments/${service##*/}.json" '{"serviceDeployments":[]}'
     fi
     ;;
+  "ecs describe-service-deployments")
+    fixture "$STUB/aws/deployment-details.json" '{"serviceDeployments":[]}'
+    ;;
   "ecs describe-service-revisions")
     # Like AWS, reject revisions of more than one service. The service is the
     # part of the ARN before the last "/".
@@ -245,8 +248,10 @@ cloudtrail_event() {
 stub_aws_sources() {
   printf '%s' '{"serviceArns":["arn:aws:ecs:eu-west-2:382373577178:service/trade-tariff-cluster-production/backend-uk","arn:aws:ecs:eu-west-2:382373577178:service/trade-tariff-cluster-production/frontend"]}' \
     > "$STUB/aws/services.json"
-  printf '{"serviceDeployments":[{"serviceArn":"arn:aws:ecs:eu-west-2:382373577178:service/trade-tariff-cluster-production/backend-uk","createdAt":"%s","status":"ROLLBACK_SUCCESSFUL","statusReason":"Circuit breaker detected a failure","targetServiceRevisionArn":"arn:rev/1"}]}' \
+  printf '{"serviceDeployments":[{"serviceDeploymentArn":"arn:deployment/backend","serviceArn":"arn:aws:ecs:eu-west-2:382373577178:service/trade-tariff-cluster-production/backend-uk","createdAt":"%s","status":"ROLLBACK_SUCCESSFUL","statusReason":"Circuit breaker detected a failure","targetServiceRevisionArn":"arn:rev/1"}]}' \
     "$(aws_ago 20)" > "$STUB/aws/deployments/backend-uk.json"
+  printf '{"serviceDeployments":[{"serviceDeploymentArn":"arn:deployment/backend","updatedAt":"%s"},{"serviceDeploymentArn":"arn:deployment/frontend","updatedAt":"%s"},{"serviceDeploymentArn":"arn:deployment/stopped","stoppedAt":"%s"}]}' \
+    "$(aws_ago 18)" "$(aws_ago 85)" "$(aws_ago 200)" > "$STUB/aws/deployment-details.json"
   printf '%s' '{"serviceRevisions":[{"serviceRevisionArn":"arn:rev/1","taskDefinition":"arn:aws:ecs:eu-west-2:382373577178:task-definition/backend-uk:811"}]}' \
     > "$STUB/aws/revisions.json"
   printf '{"Events":[{"SourceIdentifier":"postgres-aurora-production","SourceType":"db-cluster","Message":"DB cluster restarted\\n","EventCategories":["notification"],"Date":"%s"},{"SourceIdentifier":"postgres-aurora-production-1","SourceType":"db-instance","Message":"The contents of postgresql.log have exceeded the specified log_rotation_size.","Date":"%s"},{"SourceIdentifier":"rds:daily","SourceType":"db-cluster-snapshot","Message":"Automated snapshot created","EventCategories":["backup"],"Date":"%s"}]}' \
@@ -447,9 +452,11 @@ STUB
 @test "recent-changes retains ECS deployments finished after cutoff without claiming historical outcomes" {
   export STUB_AWS_ACCOUNT=382373577178
   printf '%s' '{"serviceArns":["arn:x/frontend"]}' > "$STUB/aws/services.json"
-  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","startedAt":"%s","finishedAt":"%s","status":"ROLLBACK_SUCCESSFUL","targetServiceRevisionArn":"arn:rev/1"},{"serviceArn":"arn:x/frontend","createdAt":"%s","finishedAt":"%s","status":"SUCCESSFUL","targetServiceRevisionArn":"arn:rev/2"}]}' \
+  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","startedAt":"%s","finishedAt":"%s","status":"ROLLBACK_SUCCESSFUL","serviceDeploymentArn":"arn:deployment/frontend","targetServiceRevisionArn":"arn:rev/1"},{"serviceArn":"arn:x/frontend","createdAt":"%s","finishedAt":"%s","status":"SUCCESSFUL","targetServiceRevisionArn":"arn:rev/2"}]}' \
     "$(aws_ago 150)" "$(aws_ago 150)" "$(aws_ago -1)" "$(aws_ago 10)" "$(aws_ago -1)" \
     > "$STUB/aws/deployments/frontend.json"
+  printf '{"serviceDeployments":[{"serviceDeploymentArn":"arn:deployment/frontend","updatedAt":"%s"}]}' \
+    "$(aws_ago -1)" > "$STUB/aws/deployment-details.json"
   printf '%s' '{"serviceRevisions":[{"serviceRevisionArn":"arn:rev/1","taskDefinition":"arn:task/frontend:1"},{"serviceRevisionArn":"arn:rev/2","taskDefinition":"arn:task/frontend:2"}]}' \
     > "$STUB/aws/revisions.json"
 
@@ -843,12 +850,12 @@ STUB
   export STUB_AWS_ACCOUNT=382373577178
   stub_aws_sources
   # Started before the 2 hour window and rolled back in it.
-  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","startedAt":"%s","finishedAt":"%s","status":"ROLLBACK_SUCCESSFUL","targetServiceRevisionArn":"arn:rev/2"},{"serviceArn":"arn:x/frontend","createdAt":"%s","finishedAt":"%s","status":"SUCCESSFUL","targetServiceRevisionArn":"arn:rev/3"}]}' \
+  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","startedAt":"%s","finishedAt":"%s","status":"ROLLBACK_SUCCESSFUL","serviceDeploymentArn":"arn:deployment/frontend","targetServiceRevisionArn":"arn:rev/2"},{"serviceArn":"arn:x/frontend","createdAt":"%s","finishedAt":"%s","status":"SUCCESSFUL","targetServiceRevisionArn":"arn:rev/3"}]}' \
     "$(aws_ago 150)" "$(aws_ago 150)" "$(aws_ago 100)" "$(aws_ago 300)" "$(aws_ago 290)" \
     > "$STUB/aws/deployments/frontend.json"
   # Unfinished, created before the window: one still in progress shows, and
   # one stopped with no finishedAt does not.
-  printf '{"serviceDeployments":[{"serviceArn":"arn:x/admin","createdAt":"%s","status":"IN_PROGRESS","targetServiceRevisionArn":"arn:rev/4"},{"serviceArn":"arn:x/admin","createdAt":"%s","status":"STOPPED","targetServiceRevisionArn":"arn:rev/5"}]}' \
+  printf '{"serviceDeployments":[{"serviceArn":"arn:x/admin","createdAt":"%s","status":"IN_PROGRESS","targetServiceRevisionArn":"arn:rev/4"},{"serviceArn":"arn:x/admin","createdAt":"%s","status":"STOPPED","serviceDeploymentArn":"arn:deployment/stopped","targetServiceRevisionArn":"arn:rev/5"}]}' \
     "$(aws_ago 130)" "$(aws_ago $((6 * 1440)))" > "$STUB/aws/deployments/admin.json"
   printf '%s' '{"serviceArns":["arn:x/backend-uk","arn:x/frontend","arn:x/admin"]}' > "$STUB/aws/services.json"
   jq '.serviceRevisions += [{serviceRevisionArn:"arn:rev/2",taskDefinition:"arn:task/frontend:2"},
@@ -866,12 +873,50 @@ STUB
   assert_not_contains "$output" "STOPPED"
 }
 
+@test "recent-changes uses stopped and rollback timestamps to explain ECS window coverage" {
+  export STUB_AWS_ACCOUNT=382373577178
+  printf '%s' '{"serviceArns":["arn:x/frontend"]}' > "$STUB/aws/services.json"
+  jq -n --arg old "$(aws_ago 150)" --arg recent "$(aws_ago 20)" '
+    {serviceDeployments:[
+      {serviceArn:"arn:x/stopped-in-window", serviceDeploymentArn:"arn:deployment/stopped", createdAt:$old, status:"STOPPED"},
+      {serviceArn:"arn:x/stopped-before-window", serviceDeploymentArn:"arn:deployment/old", createdAt:$old, status:"STOPPED"},
+      {serviceArn:"arn:x/rollback-later", serviceDeploymentArn:"arn:deployment/rollback", createdAt:$old, finishedAt:$recent, status:"ROLLBACK_IN_PROGRESS"}
+    ]}' > "$STUB/aws/deployments/frontend.json"
+  jq -n --arg recent "$(aws_ago 10)" --arg old "$(aws_ago 130)" --arg later "$(aws_ago -1)" '
+    {serviceDeployments:[
+      {serviceDeploymentArn:"arn:deployment/stopped", stoppedAt:$recent},
+      {serviceDeploymentArn:"arn:deployment/old", stoppedAt:$old},
+      {serviceDeploymentArn:"arn:deployment/rollback", updatedAt:$later, rollback:{startedAt:$later}}
+    ]}' > "$STUB/aws/deployment-details.json"
+
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'stopped-in-window'
+  assert_not_contains "$output" 'stopped-before-window'
+  assert_contains "$(grep 'rollback-later' <<< "$output")" '[after cutoff*]'
+
+  echo 'AccessDeniedException' > "$STUB/aws/ecs-describe-service-deployments.error"
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" 'could not read deployment timestamps for frontend: AccessDenied'
+  assert_contains "$(grep 'stopped-in-window' <<< "$output")" '[timing unknown]'
+  assert_contains "$(grep 'rollback-later' <<< "$output")" '[timing unknown]'
+
+  rm "$STUB/aws/ecs-describe-service-deployments.error"
+  printf '%s' '{"serviceDeployments":[{"serviceDeploymentArn":"arn:deployment/stopped","stoppedAt":"invalid"}]}' \
+    >| "$STUB/aws/deployment-details.json"
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" 'AWS returned incomplete deployment timestamps for frontend'
+  assert_contains "$(grep 'stopped-in-window' <<< "$output")" '[timing unknown]'
+}
+
 @test "recent-changes reads the next page of ECS deployments" {
   export STUB_AWS_ACCOUNT=382373577178
   stub_aws_sources
   printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","status":"SUCCESSFUL","targetServiceRevisionArn":"arn:rev/6"}],"nextToken":"page2"}' \
     "$(aws_ago 10)" > "$STUB/aws/deployments/frontend.json"
-  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","status":"ROLLBACK_FAILED","targetServiceRevisionArn":"arn:rev/7"}]}' \
+  printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","status":"ROLLBACK_FAILED","serviceDeploymentArn":"arn:deployment/frontend","targetServiceRevisionArn":"arn:rev/7"}]}' \
     "$(aws_ago 90)" > "$STUB/aws/deployments/frontend.page2.json"
   jq '.serviceRevisions += [{serviceRevisionArn:"arn:rev/6",taskDefinition:"arn:task/frontend:6"},
     {serviceRevisionArn:"arn:rev/7",taskDefinition:"arn:task/frontend:7"}]' \
