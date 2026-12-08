@@ -400,16 +400,18 @@ Lists what changed in one environment in a recent time window, as one timeline i
 The command only reads. It shows:
 
 - `github`: runs of `deploy-to-<env>.yml` in non-archived `trade-tariff` repositories visible to `gh`, including Terraform. Development also checks `deploy-to-development-full.yml`.
-- `ecs`: ECS service deployments, including a manual `--force-new-deployment` or rollback.
+- `ecs`: ECS service deployments, including a manual `--force-new-deployment` or rollback. On rollback rows, `attempted=` identifies the task definition ECS tried to deploy, not the one it restored.
 - `rds`: RDS events, such as reboots, failovers, maintenance and parameter changes.
 - `cloudtrail`: changes to RDS, ECS, ElastiCache, OpenSearch, load balancers, secrets, CloudFront, WAF and Route 53. For example `ModifyDBCluster`, `UpdateService` or `ExecuteCommand`. AWS limits CloudTrail lookups for the whole account, so the command looks up 21 event names, one at a time, and reads at most 50 events of each. If there are more, it tells you the time of the oldest event it read.
 
 The report shows the environment and a fixed UTC start and end time. All queries and local filters use the same end time. A source summary precedes the timeline. For each source, it shows the matching event count and one coverage status:
 
 - `complete`: the supported queries completed. This does not mean that all possible changes are covered.
-- `partial`: some queries completed, but a request failed, timed out, returned malformed data or reached a history limit.
+- `partial`: some queries completed, but a request failed, timed out, returned incomplete or malformed data, or reached a history limit.
 - `unavailable`: the source returned no usable query results.
 - `skipped`: the required tool or credentials were not available, or the AWS account did not match.
+
+A GitHub 404 does not prove that a deploy workflow is absent. The command checks the repository’s workflow list and reports incomplete coverage if it cannot confirm the workflow is absent. An ECS deployment still appears if its task definition cannot be read, but ECS coverage is marked `partial`.
 
 The default timeline shows a short summary with an evidence link. GitHub deploys show the short commit SHA and, for re-runs, the attempt number. ECS and RDS messages are reduced to categories such as `Circuit breaker` or `Restart or reboot`. `--verbose` adds timestamps, warning categories and coverage notes. Neither mode prints actor names, commit messages or raw diagnostic text. Follow the evidence link if you need that information. An empty timeline says that no matching changes were found in the available sources. It does not prove that nothing changed.
 
@@ -417,7 +419,7 @@ A change shows if it was active in the window. TIME is when it started, so a dep
 
 CloudTrail `accepted` means that AWS accepted the request, not that the change completed. Request details use an explicit allowlist. They can include an ECS task definition, desired count and force-new-deployment flag, RDS apply timing and capacity, or the number of CloudFront invalidation paths. The report does not print full request payloads, secret contents, ECS command strings or the paths themselves. Allowed values are limited to 160 characters.
 
-Each `gh` or `aws` invocation has a 30-second deadline, including retries and pagination. GitHub and ECS each run at most four repository or service workers at a time. This works with macOS and Linux Bash and does not need GNU `timeout`. Available results remain visible if another request fails. Exit 0 means that all supported queries completed. Exit 1 means that a source was skipped, failed or incomplete, or that a required tool was missing. Exit 2 means that the arguments were invalid. `TRACE` does not trace the queries or their results.
+Collection has a shared 60-second request budget. Set `RECENT_CHANGES_TIMEOUT` to a whole number from 1 to 300 to change it. Each `gh` or `aws` invocation gets at most 30 seconds, or the remaining budget if shorter, including retries and pagination. Progress goes to stderr. Once the budget expires, the command sorts and prints the results already collected. GitHub and ECS each run at most four repository or service workers at a time. This works with macOS and Linux Bash and does not need GNU `timeout`. Valid events remain visible when another request fails or another record is malformed. For GitHub, completed pages still show when a later page fails. The source summary shows the first safe failure reason for each incomplete source, even without `--verbose`. Use `--verbose` to see all warnings, including rejected record counts. Exit 0 means that all supported queries completed. Exit 1 means that a source was skipped, failed or incomplete, or that a required tool was missing. Exit 2 means that the arguments were invalid. `TRACE` does not trace the queries or their results.
 
 The report ends with manual checks for sources with partial, unavailable or skipped coverage. Each check gives a relevant history or console location. One reminder always covers job activity, SQL and selected history. The report also links to the incident playbook. Use `--verbose` for all coverage notes, including unrecognised workflow names, history limits, database connection use and job checks. CloudTrail covers selected API events only. The report does not identify a root cause or take recovery actions.
 

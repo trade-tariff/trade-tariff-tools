@@ -39,6 +39,26 @@ if [[ "$path" == orgs/* ]]; then
   exit 0
 fi
 
+# repos/trade-tariff/<repo>/actions/workflows?per_page=100
+if [[ "$path" == */actions/workflows\?* ]]; then
+  IFS=/ read -r _ _ repo _ _ <<< "$path"
+  if [[ -f "$STUB/gh/$repo/workflows.denied" ]]; then
+    echo 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+  fi
+  shopt -s nullglob
+  files=("$STUB/gh/$repo/"*.yml.json "$STUB/gh/$repo/"*.yml.listed)
+  printf '[{"total_count":%s,"workflows":[' "${#files[@]}"
+  sep=''
+  for fixture in "${files[@]}"; do
+    name="${fixture##*/}"
+    printf '%s{"path":".github/workflows/%s"}' "$sep" "${name%.*}"
+    sep=,
+  done
+  printf ']}]'
+  exit 0
+fi
+
 # repos/trade-tariff/<repo>/actions/workflows/<file>/runs?...
 IFS=/ read -r _ _ repo _ _ file _ <<< "$path"
 if [[ -f "$STUB/gh/$repo/$file.error" ]]; then
@@ -53,6 +73,13 @@ if [[ -n "$slurp" ]]; then
   printf '['; cat "$STUB/gh/$repo/$file.json"; printf ']'
 else
   cat "$STUB/gh/$repo/$file.json"
+  if [[ -f "$STUB/gh/$repo/$file.page-2.json" ]]; then
+    cat "$STUB/gh/$repo/$file.page-2.json"
+  fi
+  if [[ -f "$STUB/gh/$repo/$file.next-hang" ]]; then
+    printf '\n{"workflow_runs":['
+    exec /bin/sleep 60
+  fi
 fi
 STUB
   chmod +x "$stub_bin/gh"
@@ -293,11 +320,85 @@ stub_aws_sources() {
   [ "$status" -eq 1 ]
   for source in github ecs cloudtrail; do
     assert_contains "$output" "$(printf '  %-10s %-11s' "$source" partial)"
-    assert_contains "$output" "$source: malformed response or parse failure"
   done
+  assert_contains "$output" 'github: malformed response or parse failure'
+  assert_contains "$output" 'ecs: malformed response or parse failure'
+  assert_contains "$output" 'cloudtrail: ModifyDBCluster in eu-west-2: rejected 1 malformed record(s)'
   assert_contains "$output" "$(printf '  %-10s %-11s' rds unavailable)"
   assert_contains "$output" "ROLLBACK_SUCCESSFUL"
   assert_contains "$output" "ecs UpdateService"
+}
+
+@test "recent-changes keeps good records on either side of a rejected record" {
+  export STUB_AWS_ACCOUNT=382373577178
+  stub_aws_sources
+  jq '.serviceDeployments = [.serviceDeployments[0], {createdAt:"invalid"}, (.serviceDeployments[0] | .serviceArn = "arn:x/extra-service")]' \
+    "$STUB/aws/deployments/backend-uk.json" > "$STUB/aws/deployments/frontend.json"
+  jq '.Events = [.Events[0], {Date:"invalid", Message:"test"}, (.Events[0] | .SourceIdentifier = "extra-database")]' \
+    "$STUB/aws/rds-events.json" > "$tmpdir/rds-mixed.json"
+  mv "$tmpdir/rds-mixed.json" "$STUB/aws/rds-events.json"
+  stub_github_runs trade-tariff-backend deploy-to-production.yml \
+    "$(github_run 10 '"success"' aaa1111)" '{"created_at":"invalid"}' "$(github_run 11 '"success"' bbb2222)"
+  printf '{"Events":[%s,%s,%s]}' \
+    "$(cloudtrail_event 20 ecs UpdateService alice first-service)" \
+    "$(cloudtrail_event 25 ecs UpdateService alice misreported-service null)" \
+    "$(cloudtrail_event 21 ecs UpdateService alice last-service | jq '.Resources += [{ResourceType:"AWS::ECS::Service"}]')" \
+    > "$STUB/aws/cloudtrail/eu-west-2-UpdateService.json"
+
+  run "$repo_root/bin/recent-changes" --verbose
+  [ "$status" -eq 1 ]
+  for source in github ecs rds cloudtrail; do
+    assert_contains "$output" "$(printf '  %-10s %-11s' "$source" partial)"
+    assert_contains "$output" "${source}: "
+  done
+  for expected in sha=aaa1111 sha=bbb2222 first-service last-service extra-service extra-database; do
+    assert_contains "$output" "$expected"
+  done
+  assert_not_contains "$output" 'misreported-service'
+  [ "$(grep -Ec '^(github|ecs|rds|cloudtrail): .*: rejected 1 malformed record\(s\)$' <<< "$output")" -eq 4 ]
+}
+
+@test "recent-changes enforces a shared budget and reports work already collected" {
+  export STUB_AWS_ACCOUNT=382373577178 RECENT_CHANGES_TIMEOUT=5 GH_AUTH_EXIT=1
+  stub_aws_sources
+  touch "$STUB/aws/cloudtrail/eu-west-2-ModifyDBInstance.hang"
+  # Fail fast against implementations that still start a fresh 30s timer.
+  cat > "$stub_bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == 30 ]]; then exec /bin/sleep 6; fi
+exec /bin/sleep "$@"
+STUB
+  chmod +x "$stub_bin/sleep"
+
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "$(printf '  %-10s %-11s 1 events' cloudtrail partial)"
+  assert_contains "$output" 'could not look up ModifyDBInstance in eu-west-2: collection deadline reached'
+  assert_contains "$output" 'Collecting recent changes for production (up to 5 seconds for requests)'
+  assert_contains "$output" 'rds ModifyDBCluster'
+  assert_not_contains "$(cat "$STUB/aws-calls.txt")" 'AttributeValue=RebootDBInstance'
+  [ "$(grep -c '^Timeline ' <<< "$output")" -eq 1 ]
+}
+
+@test "recent-changes retains completed GitHub pages when the next page times out" {
+  export RECENT_CHANGES_TIMEOUT=10 STUB_TOTAL_COUNT=3
+  stub_github_runs trade-tariff-backend deploy-to-production.yml "$(github_run 10 '"success"' aaa1111)"
+  stub_github_runs trade-tariff-backend deploy-to-production.yml.page-2 "$(github_run 11 '"success"' bbb2222)"
+  touch "$STUB/gh/trade-tariff-backend/deploy-to-production.yml.next-hang"
+  # Accelerate the watchdog, not GitHub's simulated hung page.
+  cat > "$stub_bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+exec /bin/sleep 1
+STUB
+  chmod +x "$stub_bin/sleep"
+
+  run "$repo_root/bin/recent-changes" --verbose
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "$(printf '  %-10s %-11s 2 events' github partial)"
+  assert_contains "$output" 'could not finish reading trade-tariff-backend/deploy-to-production.yml: collection deadline reached'
+  assert_contains "$output" 'trade-tariff-backend/deploy-to-production.yml: incomplete or malformed page'
+  assert_contains "$output" 'sha=aaa1111'
+  assert_contains "$output" 'sha=bbb2222'
 }
 
 @test "recent-changes uses one end time and filters future events from every source" {
@@ -560,7 +661,7 @@ STUB
   [ "$status" -eq 0 ]
   assert_contains "$output" "$(shown_ago 20)  ecs         backend-uk"
   assert_contains "$output" "ROLLBACK_SUCCESSFUL"
-  assert_contains "$output" "backend-uk:811 - Circuit breaker"
+  assert_contains "$output" "attempted=backend-uk:811 - Circuit breaker"
   assert_contains "$output" "$(shown_ago 30)  rds         postgres-aurora-production"
   assert_contains "$output" "Restart or reboot"
   assert_not_contains "$output" "restarted\\n"
@@ -641,6 +742,21 @@ STUB
   assert_contains "$output" "ROLLBACK_SUCCESSFUL"
 }
 
+@test "recent-changes verifies a workflow is absent before treating HTTP 404 as complete" {
+  export STUB_AWS_ACCOUNT=382373577178
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "$(printf '  %-10s %-11s 0 events' github complete)"
+
+  mkdir -p "$STUB/gh/trade-tariff-backend" "$STUB/gh/trade-tariff-frontend"
+  touch "$STUB/gh/trade-tariff-backend/deploy-to-production.yml.listed" "$STUB/gh/trade-tariff-frontend/workflows.denied"
+  run "$repo_root/bin/recent-changes" --verbose
+  [ "$status" -eq 1 ]
+  assert_contains "$output" 'deploy-to-production.yml exists but its runs returned HTTP 404; check Actions access'
+  assert_contains "$output" 'deploy-to-production.yml returned HTTP 404; could not verify workflow access'
+  assert_not_contains "$output" "$(printf '  %-10s %-11s' github complete)"
+}
+
 @test "recent-changes warns when a GitHub repository cannot be read" {
   mkdir -p "$STUB/gh/trade-tariff-backend"
   touch "$STUB/gh/trade-tariff-backend/deploy-to-production.yml.error"
@@ -649,7 +765,7 @@ STUB
   run "$repo_root/bin/recent-changes" production --verbose
 
   [ "$status" -eq 1 ]
-  assert_contains "$output" "github: could not read trade-tariff-backend/deploy-to-production.yml: server error"
+  assert_contains "$output" "github: could not finish reading trade-tariff-backend/deploy-to-production.yml: server error"
   assert_contains "$output" "def5678"
 }
 
@@ -735,6 +851,10 @@ STUB
   printf '{"serviceDeployments":[{"serviceArn":"arn:x/admin","createdAt":"%s","status":"IN_PROGRESS","targetServiceRevisionArn":"arn:rev/4"},{"serviceArn":"arn:x/admin","createdAt":"%s","status":"STOPPED","targetServiceRevisionArn":"arn:rev/5"}]}' \
     "$(aws_ago 130)" "$(aws_ago $((6 * 1440)))" > "$STUB/aws/deployments/admin.json"
   printf '%s' '{"serviceArns":["arn:x/backend-uk","arn:x/frontend","arn:x/admin"]}' > "$STUB/aws/services.json"
+  jq '.serviceRevisions += [{serviceRevisionArn:"arn:rev/2",taskDefinition:"arn:task/frontend:2"},
+    {serviceRevisionArn:"arn:rev/4",taskDefinition:"arn:task/admin:4"}]' \
+    "$STUB/aws/revisions.json" > "$tmpdir/active-revisions.json"
+  mv "$tmpdir/active-revisions.json" "$STUB/aws/revisions.json"
 
   run "$repo_root/bin/recent-changes" production
 
@@ -753,6 +873,10 @@ STUB
     "$(aws_ago 10)" > "$STUB/aws/deployments/frontend.json"
   printf '{"serviceDeployments":[{"serviceArn":"arn:x/frontend","createdAt":"%s","status":"ROLLBACK_FAILED","targetServiceRevisionArn":"arn:rev/7"}]}' \
     "$(aws_ago 90)" > "$STUB/aws/deployments/frontend.page2.json"
+  jq '.serviceRevisions += [{serviceRevisionArn:"arn:rev/6",taskDefinition:"arn:task/frontend:6"},
+    {serviceRevisionArn:"arn:rev/7",taskDefinition:"arn:task/frontend:7"}]' \
+    "$STUB/aws/revisions.json" > "$tmpdir/paged-revisions.json"
+  mv "$tmpdir/paged-revisions.json" "$STUB/aws/revisions.json"
 
   run "$repo_root/bin/recent-changes" production
 
@@ -787,6 +911,20 @@ STUB
   assert_contains "$output" "ecs: could not read task definitions: AccessDenied"
 }
 
+@test "recent-changes flags missing ECS revisions without dropping known task definitions" {
+  export STUB_AWS_ACCOUNT=382373577178
+  stub_aws_sources
+  jq '.serviceDeployments += [(.serviceDeployments[0] | .targetServiceRevisionArn = "arn:rev/2")]' \
+    "$STUB/aws/deployments/backend-uk.json" > "$tmpdir/extra-revision.json"
+  mv "$tmpdir/extra-revision.json" "$STUB/aws/deployments/backend-uk.json"
+  run "$repo_root/bin/recent-changes"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "$(printf '  %-10s %-11s 2 events' ecs partial)"
+  assert_contains "$output" '1 of 2 requested revisions missing usable task definitions; AWS reported 0 failures'
+  assert_contains "$output" 'backend-uk:811'
+  assert_contains "$output" 'task definition unknown'
+}
+
 @test "recent-changes reads task definitions 20 revisions at a time" {
   export STUB_AWS_ACCOUNT=382373577178
   stub_aws_sources
@@ -801,8 +939,9 @@ STUB
 
   run "$repo_root/bin/recent-changes" production
 
-  # Both calls work. A second call must not fail on its error file.
-  [ "$status" -eq 0 ]
+  # Both batches run even though the fixture returns only one revision.
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "$(printf '  %-10s %-11s 25 events' ecs partial)"
   assert_not_contains "$output" "could not read task definitions"
   [ "$(grep -c 'ecs describe-service-revisions' "$STUB/aws-calls.txt")" -eq 2 ]
 }
@@ -892,7 +1031,7 @@ STUB
   rds_status="${rds_row%%notification*}"
   ecs_status="${ecs_row%%ROLLBACK_SUCCESSFUL*}"
   rds_details="${rds_row%%RDS event*}"
-  ecs_details="${ecs_row%%backend-uk:811*}"
+  ecs_details="${ecs_row%%attempted=backend-uk:811*}"
   [ "${#rds_status}" -eq "${#status_at}" ]
   [ "${#ecs_status}" -eq "${#status_at}" ]
   [ "${#rds_details}" -eq "${#details_at}" ]
@@ -1094,7 +1233,7 @@ tty_report() {
   local row
   row="$(printf '%s\n' "$output" | grep ROLLBACK_SUCCESSFUL)"
   assert_contains "$row" 'backend-uk:811'
-  assert_contains "$row" 'backend-uk:811 [after cutoff*]'
+  assert_contains "$row" 'attempted=backend-uk:811 [after cutoff*]'
   row="$(printf '%s\n' "$output" | grep 'rds         postgres-aurora-production')"
   assert_contains "$row" 'RDS event'
   row="$(printf '%s\n' "$output" | grep sha=latefai)"
