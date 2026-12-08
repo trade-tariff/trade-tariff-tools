@@ -1,0 +1,787 @@
+#!/usr/bin/env bash
+
+[[ "$TRACE" ]] && set -o xtrace
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o noclobber
+# Raw responses and CLI arguments can contain private data. Do not trace them.
+set +o xtrace
+export AWS_PAGER='' AWS_CLI_AUTO_PROMPT=off GH_PROMPT_DISABLED=1
+
+usage() {
+  cat <<'USAGE'
+Usage: bin/recent-changes [options] [development|staging|production]
+
+Show recent GitHub deploy runs, ECS deployments and selected CloudTrail
+changes for one environment. The command is read-only. See README for scope.
+
+  -s, --since DURATION   Look back up to 14d (default: 2h).
+  --verbose              Show evidence URLs, timestamps and all warnings.
+  -h, --help             Show this help.
+
+Default environment: production. AWS_PROFILE must match the environment.
+RECENT_CHANGES_TIMEOUT sets the request budget (1-300 seconds, default 60).
+Each request gets at most 30 seconds. Requires jq; uses gh and aws.
+
+Exit codes:
+  0  Supported queries completed, not proof that nothing else changed.
+  1  One or more sources skipped, failed or incomplete.
+  2  Usage error.
+USAGE
+}
+
+environment="production"
+since="2h"
+region="eu-west-2"
+github_org="trade-tariff"
+verbose=0
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -s|--since)
+      if [[ "$#" -lt 2 ]]; then
+        echo "--since needs a duration, for example 30m, 2h or 1d" >&2
+        exit 2
+      fi
+      since="$2"
+      shift 2
+      ;;
+    --verbose)
+      verbose=1
+      shift
+      ;;
+    development|staging|production)
+      environment="$1"
+      shift
+      ;;
+    *)
+      echo "Unknown argument" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# A leading zero is not allowed, because bash reads 08 as a bad octal number.
+if [[ ! "$since" =~ ^([1-9][0-9]*)([mhd])$ ]]; then
+  echo "--since needs a duration, for example 30m, 2h or 1d" >&2
+  exit 2
+fi
+# 14 days is at most 20160 minutes. Reject longer strings before arithmetic.
+if [[ "${#BASH_REMATCH[1]}" -gt 5 ]]; then
+  echo "--since must be 14d or less" >&2
+  exit 2
+fi
+case "${BASH_REMATCH[2]}" in
+  m) since_seconds=$((BASH_REMATCH[1] * 60)) ;;
+  h) since_seconds=$((BASH_REMATCH[1] * 3600)) ;;
+  d) since_seconds=$((BASH_REMATCH[1] * 86400)) ;;
+esac
+if [[ "$since_seconds" -gt $((14 * 86400)) ]]; then
+  echo "--since must be 14d or less" >&2
+  exit 2
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "Missing required command: jq" >&2
+  exit 1
+fi
+
+collection_budget="${RECENT_CHANGES_TIMEOUT-60}"
+if [[ ! "$collection_budget" =~ ^[1-9][0-9]{0,2}$ ]] || [[ "$collection_budget" -gt 300 ]]; then
+  echo 'RECENT_CHANGES_TIMEOUT must be between 1 and 300 seconds' >&2
+  exit 2
+fi
+
+case "$environment" in
+  development) account_id="844815912454" ;;
+  staging) account_id="451934005581" ;;
+  production) account_id="382373577178" ;;
+esac
+cluster="trade-tariff-cluster-$environment"
+
+now_epoch="$(date -u +%s)"
+since_epoch=$((now_epoch - since_seconds))
+# GitHub runs and ECS deployments are found by creation time, but a deploy can
+# be active in the window after it was created: a GitHub re-run keeps the
+# created time of the first attempt, and an ECS deployment can start before
+# the window and roll back in it. So ask for changes created before the
+# window too, and keep the ones that were active in the window. GitHub allows
+# a re-run for 30 days. An ECS deployment ends in minutes or hours.
+github_lookback_epoch=$((since_epoch - 30 * 86400))
+ecs_lookback_epoch=$((since_epoch - 7 * 86400))
+# All times go through jq, so the command works with GNU date and BSD date.
+since_iso="$(jq -nr --argjson t "$since_epoch" '$t | todate')"
+now_iso="$(jq -nr --argjson t "$now_epoch" '$t | todate')"
+github_lookback_iso="$(jq -nr --argjson t "$github_lookback_epoch" '$t | todate')"
+ecs_lookback_iso="$(jq -nr --argjson t "$ecs_lookback_epoch" '$t | todate')"
+
+# A glob with no match gives no words, so an empty result is not an error.
+shopt -s nullglob
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+# Shared jq functions.
+#
+# epoch: convert an AWS or GitHub timestamp to Unix seconds. AWS CLI gives
+# times such as 2026-10-22T14:20:01.123000+01:00. GitHub gives
+# 2026-10-22T14:20:01Z. jq cannot read the fraction or the offset, so cut the
+# time to whole seconds and apply the offset by hand.
+#
+# row: print one timeline row as TSV, on one line. Line breaks and runs of
+# spaces in a field become one space. A row has no empty fields, because bash
+# "read" joins empty tab-separated fields together.
+# shellcheck disable=SC2016 # $ is jq syntax, not shell
+jq_lib='
+def epoch:
+  if type == "number" then floor
+  else
+    (.[0:19] + "Z" | fromdateiso8601)
+    - ([capture("(?<sign>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")] | first
+       | if . == null then 0
+         else ((.h | tonumber) * 3600 + (.m | tonumber) * 60)
+              * (if .sign == "+" then 1 else -1 end)
+         end)
+  end;
+def rollback_status: (.status // "") | startswith("ROLLBACK_");
+def deployment_needs_details($end):
+  (((.startedAt // .createdAt) | epoch) <= $end)
+  and (.status == "STOPPED" or rollback_status);
+def deployment_timing_unknown:
+  (.status == "STOPPED" and .stoppedAt == null)
+  or (rollback_status and .updatedAt == null);
+def deployment_later_activity:
+  [.finishedAt, .stoppedAt, .updatedAt, .rollbackStartedAt] | map(select(. != null) | epoch) | max;
+# Keep candidates with unknown stop or rollback timing, but label them rather
+# than claiming they were active. Use startedAt even if createdAt is older.
+def active($since; $end):
+  (((.startedAt // .createdAt) | epoch) <= $end)
+  and ((((.startedAt // .createdAt) | epoch) >= $since)
+       or ((deployment_later_activity // 0) >= $since)
+       or deployment_timing_unknown
+       or ([.status] | inside(["PENDING", "IN_PROGRESS", "STOP_REQUESTED",
+                                "ROLLBACK_REQUESTED", "ROLLBACK_IN_PROGRESS"])));
+def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | gsub("\\s+"; " ");
+# Classify diagnostic prose without printing it. Messages can include data
+# supplied by users, even when the underlying event comes from AWS.
+def diagnostic($fallback):
+  (. // "") as $text
+  | if $text | test("circuit breaker"; "i") then "Circuit breaker"
+    elif $text | test("failover"; "i") then "Failover"
+    elif $text | test("restart|reboot"; "i") then "Restart or reboot"
+    elif $text | test("roll.?back"; "i") then "Rollback"
+    elif $text | test("timeout|timed out"; "i") then "Timeout"
+    elif $text | test("access denied"; "i") then "Access denied"
+    elif $text | test("abort"; "i") then "Aborted"
+    elif $text | test("fail|error"; "i") then "Failure"
+    elif $text | test("maintenance"; "i") then "Maintenance"
+    else $fallback end;
+# GitHub run URLs are external input. Reject controls, credentials, other hosts
+# and non-run paths rather than trying to repair a potentially hostile URL.
+def run_url:
+  if type == "string" and (test("[\u0000-\u0020\u007f-\u009f]") | not)
+     and test("^https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$")
+  then . else "-" end;
+def console($service; $region):
+  "https://console.aws.amazon.com/" + $service
+  + (if $service == "ecs/v2" then "" else "/home" end)
+  + "?region=" + ($region | @uri);
+# Use a constant marker, never a jq error containing source data.
+def checked_row(f): try f catch "!rejected";
+def row($t; $source; $what; $status; $details; $summary; $url):
+  [$t, ($t | strftime("%Y-%m-%d %H:%M")), $source, $what, $status, $details,
+   ($summary + (if ($details | contains("status observed after cutoff")) then " [after cutoff*]" else "" end)), $url]
+  | map(clean | ltrimstr(" ") | rtrimstr(" ")
+        | if . == "" or . == "null" then "-" else . end)
+  | @tsv;
+'
+
+# Kill descendants too: pagination and retries must not outlive a timeout.
+kill_tree() {
+  local pid="$1" child
+  # Stop the parent first, so reaping a killed sleep cannot fire the watchdog
+  # during cleanup, and an external command cannot spawn more descendants.
+  kill -STOP "$pid" 2>/dev/null || return 0
+  for child in $(ps -eo pid=,ppid= | awk -v parent="$pid" '$2 == parent {print $1}'); do
+    kill_tree "$child"
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# Portable watchdog. Never give a request more than the remaining shared
+# budget, including retries and pagination within the CLI invocation.
+bounded() {
+  local command_pid timer_pid result=0 remaining limit=30
+  local message='request timed out after 30 seconds'
+  remaining=$((collection_budget - SECONDS))
+  if [[ "$remaining" -le 0 ]]; then
+    echo 'collection deadline reached' >&2
+    return 1
+  fi
+  if [[ "$remaining" -le "$limit" ]]; then
+    limit="$remaining"
+    message='collection deadline reached'
+  fi
+  "$@" &
+  command_pid=$!
+  (
+    sleep "$limit" &
+    wait "$!"
+    echo "$message" >&2
+    kill_tree "$command_pid"
+  ) &
+  timer_pid=$!
+  wait "$command_pid" || result=$?
+  kill_tree "$timer_pid"
+  wait "$timer_pid" 2>/dev/null || true
+  return "$result"
+}
+
+# Four workers per source, compatible with macOS Bash 3.2 (no wait -n).
+wait_batch() {
+  local pid
+  [[ "${#workers[@]}" -gt 0 ]] || return 0
+  for pid in "${workers[@]}"; do wait "$pid" || true; done
+  workers=()
+}
+
+valid_json() {
+  local source="$1" file="$2" shape="$3"
+  if ! jq -e "$shape" "$file" >/dev/null 2>&1; then
+    warn "$source: malformed response or parse failure"
+    return 1
+  fi
+  echo ok >> "$workdir/$source.ok"
+}
+
+# Each warning is one short write, so sources that run at the same time can
+# append to the same file safely.
+warn() {
+  echo "$*" >> "$workdir/warnings"
+}
+
+# Report rejected records without exposing parser errors or losing good rows.
+report_rows() {
+  local source="$1" context="$2" file="$3" rejected
+  rejected="$(grep -cx '!rejected' "$file")" || true
+  if [[ "$rejected" -gt 0 ]]; then
+    warn "$source: $context: rejected $rejected malformed record(s)"
+  fi
+  awk '$0 != "!rejected"' "$file"
+}
+
+# Never print raw CLI errors. They can include principals, URLs or payloads.
+error_category() {
+  local file="$1"
+  if grep -Fq 'collection deadline reached' "$file"; then
+    echo 'collection deadline reached'
+  elif grep -Fq 'request timed out after 30 seconds' "$file"; then
+    echo 'request timed out after 30 seconds'
+  elif grep -Eq 'AccessDenied|UnauthorizedOperation|HTTP 403' "$file"; then
+    echo 'AccessDenied'
+  elif grep -Eq 'ExpiredToken|InvalidClientTokenId' "$file"; then
+    echo 'expired or invalid credentials'
+  elif grep -Eq 'Throttling|Rate exceeded|HTTP 429' "$file"; then
+    echo 'rate limited'
+  elif grep -Fq 'HTTP 404' "$file"; then
+    echo 'HTTP 404 (not found or not accessible)'
+  elif grep -Eq 'HTTP 5[0-9][0-9]' "$file"; then
+    echo 'server error'
+  else
+    echo 'request or response processing failed'
+  fi
+}
+
+# github: runs of deploy-to-<env>.yml in each repository. Every deployable
+# trade-tariff repository uses this file name, so the command finds the
+# repositories at run time and does not keep a list.
+github_runs() {
+  local repo="$1" file="$2" out="$3" request_failed=0
+
+  # Without --slurp, gh writes each page as a separate JSON value. Preserve
+  # complete pages even if a later page fails or is cut off by the watchdog.
+  if ! bounded gh api --method=GET --paginate \
+      "repos/$github_org/$repo/actions/workflows/$file/runs?per_page=100&created=$github_lookback_iso..$now_iso" \
+      > "$out.raw" 2> "$out.err"; then
+    # A first-page 404 can also mean we cannot read Actions. A successful,
+    # complete workflow listing can distinguish that from an absent workflow.
+    if grep -q 'HTTP 404' "$out.err" && ! jq -en 'first(inputs | select(type == "object" and has("workflow_runs")))' "$out.raw" >/dev/null 2>&1; then
+      if ! bounded gh api --method=GET --paginate --slurp \
+          "repos/$github_org/$repo/actions/workflows?per_page=100" > "$out.workflows" 2> "$out.workflows.err"; then
+        warn "github: $repo/$file returned HTTP 404; could not verify workflow access: $(error_category "$out.workflows.err")"
+      elif ! jq -e 'type == "array" and length > 0 and all(.[];
+          (.total_count | type == "number") and (.workflows | type == "array")
+          and all(.workflows[]; (.path | type == "string")))
+          and (([.[].workflows[].path] | unique | length) >= .[0].total_count)' "$out.workflows" >/dev/null 2>&1; then
+        warn "github: $repo/$file returned HTTP 404; workflow listing was incomplete or malformed"
+      elif jq -e --arg path ".github/workflows/$file" 'any(.[].workflows[]; .path == $path)' "$out.workflows" >/dev/null; then
+        warn "github: $repo/$file exists but its runs returned HTTP 404; check Actions access"
+      else
+        echo ok >> "$workdir/github.ok"
+      fi
+      return 0
+    fi
+    warn "github: could not finish reading $repo/$file: $(error_category "$out.err")"
+    request_failed=1
+  fi
+
+  if ! jq -c 'if type == "object" and (.workflow_runs | type == "array") and (.total_count | type == "number") then . else "!rejected" end' \
+    "$out.raw" > "$out.pages" 2>> "$out.err"; then
+    warn "github: $repo/$file: incomplete or malformed page"
+  fi
+  if grep -qx '"!rejected"' "$out.pages"; then
+    warn "github: malformed response or parse failure for $repo/$file"
+  fi
+  jq -c 'objects' "$out.pages" > "$out.json"
+  if [[ ! -s "$out.json" ]]; then
+    if [[ "$request_failed" -eq 0 ]]; then warn "github: $repo/$file: no usable pages"; fi
+    return 0
+  fi
+  echo ok >> "$workdir/github.ok"
+
+  # GitHub returns at most 1000 runs for a filtered list.
+  if [[ "$request_failed" -eq 0 ]] && ! jq -es '(map(.workflow_runs | length) | add // 0) >= (first.total_count // 0)' "$out.json" >/dev/null; then
+    warn "github: $repo/$file has more runs than GitHub returns. Deploys created before the window can be missing, such as re-runs of old deploys."
+  fi
+
+  # Keep a run that started by the cutoff if it is unfinished or its latest
+  # status change is after the window starts. An update after the cutoff must
+  # not hide an overlapping run. Label that status as a later observation.
+  # A production deploy that starts from a failed staging deploy has the
+  # conclusion "skipped". It changed nothing, so do not show it.
+  if ! jq -r --arg repo "$repo" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+    .workflow_runs[]
+    | checked_row(select(((.run_started_at // .created_at) | epoch) <= $end)
+    | select(.conclusion != "skipped")
+    | select(.status != "completed" or (.updated_at | epoch) >= $since)
+    | ((.run_started_at // .created_at) | epoch) as $t
+    | (["sha=\(.head_sha[0:7])",
+        (if (.run_attempt // 1) > 1 then "attempt \(.run_attempt)" else empty end)] | join(" ")) as $summary
+    | row($t; "github"; ($repo | ltrimstr("trade-tariff-")); (.conclusion // .status);
+        ($summary + " activity=\(.updated_at | epoch | todate)" +
+          (if (.updated_at | epoch) > $end then
+             " (after cutoff); status observed after cutoff; historical status unavailable"
+           else "" end));
+        $summary;
+        (.html_url | run_url)))
+  ' "$out.json" > "$out.parsed" 2>> "$out.err"; then
+    warn "github: could not finish parsing runs of $repo/$file"
+  fi
+  report_rows github "$repo/$file" "$out.parsed" > "$out.tsv"
+}
+
+github_rows() {
+  local repos files repo file index=0
+  local workers=()
+
+  if ! command -v gh >/dev/null 2>&1; then
+    echo skipped > "$workdir/github.state"
+    warn "github: skipped. Install the GitHub CLI (gh)."
+    return
+  fi
+  if ! bounded gh auth status >/dev/null 2> "$workdir/github-auth.err"; then
+    echo skipped > "$workdir/github.state"
+    warn "github: skipped. gh is not logged in. Run: gh auth login ($(error_category "$workdir/github-auth.err"))."
+    return
+  fi
+
+  if ! bounded gh api --method=GET --paginate --slurp "orgs/$github_org/repos?per_page=100" > "$workdir/repos.json" 2> "$workdir/repos.err"; then
+    warn "github: repository discovery failed: $(error_category "$workdir/repos.err")"
+    return
+  fi
+  valid_json github "$workdir/repos.json" 'type == "array" and all(.[]; type == "array" and all(.[]; (.name | type == "string") and (.archived | type == "boolean")))' || return 0
+  repos="$(jq -r '.[][] | select(.archived | not) | .name' "$workdir/repos.json")"
+
+  files=("deploy-to-$environment.yml")
+  [[ "$environment" == "development" ]] && files+=("deploy-to-development-full.yml")
+
+  for repo in $repos; do
+    for file in "${files[@]}"; do
+      if [[ "$SECONDS" -ge "$collection_budget" ]]; then
+        warn 'github: collection deadline reached before all workflows were queried'
+        break 2
+      fi
+      index=$((index + 1))
+      github_runs "$repo" "$file" "$workdir/github-$index" &
+      workers+=("$!")
+      if [[ "${#workers[@]}" -eq 4 ]]; then wait_batch; fi
+    done
+  done
+  wait_batch
+  cat /dev/null "$workdir"/github-*.tsv
+}
+
+# Read the task definitions of up to 20 service revisions of one service.
+# AWS rejects a call with revisions of more than one service. If the call
+# fails, the deployments still show, with "task definition unknown".
+describe_revisions() {
+  local out="$1" missing failures
+  shift
+  if ! bounded aws ecs describe-service-revisions --service-revision-arns "$@" \
+    --region "$region" --output json > "$out.raw" 2> "$out.err"; then
+    warn "ecs: could not read task definitions: $(error_category "$out.err")"
+  elif valid_json ecs "$out.raw" '(.serviceRevisions | type == "array") and ((.failures // []) | type == "array")'; then
+    jq '{serviceRevisions: [.serviceRevisions[] | objects | select((.serviceRevisionArn | type == "string") and (.taskDefinition | strings | length > 0))]}' \
+      "$out.raw" > "$out.json"
+    missing="$(jq --args '($ARGS.positional - [.serviceRevisions[].serviceRevisionArn]) | length' "$@" < "$out.json")"
+    failures="$(jq '(.failures // []) | length' "$out.raw")"
+    if [[ "$missing" -gt 0 || "$failures" -gt 0 ]]; then
+      warn "ecs: task definition lookup: $missing of $# requested revisions missing usable task definitions; AWS reported $failures failures"
+    fi
+  fi
+}
+
+# Fetch timestamps absent from the list API. Each request accepts 20 ARNs.
+describe_deployment_times() {
+  local out="$1" service="$2"
+  shift 2
+  if ! bounded aws ecs describe-service-deployments --service-deployment-arns "$@" \
+    --region "$region" --output json > "$out.raw" 2> "$out.err"; then
+    warn "ecs: could not read deployment timestamps for $service: $(error_category "$out.err")"
+  elif valid_json ecs "$out.raw" '(.serviceDeployments | type == "array") and ((.failures // []) | type == "array")'; then
+    jq "$jq_lib"'
+      def usable_time: . as $time | try (epoch | $time) catch null;
+      [.serviceDeployments[] | objects | select(.serviceDeploymentArn | type == "string") |
+       {key: .serviceDeploymentArn, value: {
+         status: (.status | strings // null),
+         stoppedAt: (.stoppedAt | usable_time),
+         updatedAt: (.updatedAt | usable_time),
+         rollbackStartedAt: ((.rollback | objects | .startedAt | usable_time) // null)
+       }}] | from_entries
+    ' "$out.raw" > "$out.json" || {
+      warn "ecs: could not parse deployment timestamps for $service"
+      return 0
+    }
+    if ! jq -e --args '($ARGS.positional - keys | length) == 0' "$@" < "$out.json" >/dev/null \
+        || ! jq -e '(.failures // []) | length == 0' "$out.raw" >/dev/null; then
+      warn "ecs: AWS returned incomplete deployment timestamps for $service"
+    fi
+  fi
+}
+
+# The deployments of one service, newest first, and their task definitions.
+# The AWS CLI does not page through list-service-deployments, so follow
+# nextToken here, up to 5 pages. A service normally has about 20 deployments
+# in 7 days, so 1 page is usual.
+service_deployments() {
+  local arn="$1" index="$2" page=1 token="" batch=0 detail_batch=0 deployment
+  local args revisions deployments=()
+  local out="$workdir/ecs-$index"
+
+  while :; do
+    args=(--cluster "$cluster" --service "$arn" --created-at "{\"after\":\"$ecs_lookback_iso\",\"before\":\"$now_iso\"}"
+      --max-results 100 --region "$region" --output json)
+    [[ -n "$token" ]] && args+=(--next-token "$token")
+    if ! bounded aws ecs list-service-deployments "${args[@]}" > "$out-$page.raw" 2> "$out-$page.err"; then
+      warn "ecs: could not read the deployments of ${arn##*/}: $(error_category "$out-$page.err")"
+      break
+    fi
+    valid_json ecs "$out-$page.raw" '(.serviceDeployments | type == "array")' || break
+    mv "$out-$page.raw" "$out-$page.json"
+    token="$(jq -r '.nextToken // empty' "$out-$page.json")"
+    [[ -z "$token" ]] && break
+    if [[ "$page" -eq 5 ]]; then
+      warn "ecs: ${arn##*/} has more deployments than the command reads (5 pages). Some older deploys are not shown."
+      break
+    fi
+    page=$((page + 1))
+  done
+
+  while IFS= read -r deployment; do
+    deployments+=("$deployment")
+    if [[ "${#deployments[@]}" -eq 20 ]]; then
+      detail_batch=$((detail_batch + 1))
+      describe_deployment_times "$workdir/times-$index-$detail_batch" "${arn##*/}" "${deployments[@]}"
+      deployments=()
+    fi
+  done < <(cat /dev/null "$out"-[0-9]*.json | jq -r --argjson end "$now_epoch" "$jq_lib"'
+    .serviceDeployments[] | try (select(deployment_needs_details($end)) | .serviceDeploymentArn | strings) catch empty
+  ' | sort -u)
+  if [[ "${#deployments[@]}" -gt 0 ]]; then
+    detail_batch=$((detail_batch + 1))
+    describe_deployment_times "$workdir/times-$index-$detail_batch" "${arn##*/}" "${deployments[@]}"
+  fi
+
+  # Use the same enriched deployment records for revision lookup and rendering.
+  cat /dev/null "$workdir"/times-"$index"-*.json > "$out.times"
+  if ! cat /dev/null "$out"-[0-9]*.json | jq -c --slurpfile times "$out.times" '
+    ($times | add // {}) as $details | .serviceDeployments[]
+    | if type != "object" then .
+      elif .serviceDeploymentArn != null and (.serviceDeploymentArn | type != "string") then
+        # Pass a rejected record to the per-row parser without aborting the page.
+        "!rejected"
+      else
+        ($details[.serviceDeploymentArn // ""] // {} | with_entries(select(.value != null))) as $extra
+        | . + $extra
+      end
+  ' > "$out.records"; then
+    warn "ecs: could not finish enriching deployments for ${arn##*/}"
+  fi
+
+  # Read only the target revisions of deployments that show, 20 at a time.
+  revisions=()
+  while IFS= read -r arn; do
+    revisions+=("$arn")
+    if [[ "${#revisions[@]}" -eq 20 ]]; then
+      batch=$((batch + 1))
+      describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
+      revisions=()
+    fi
+  done < <(jq -r --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+        try (select(active($since; $end)) | .targetServiceRevisionArn // empty) catch empty
+      ' "$out.records" | sort -u)
+  if [[ "${#revisions[@]}" -gt 0 ]]; then
+    batch=$((batch + 1))
+    describe_revisions "$workdir/revisions-$index-$batch" "${revisions[@]}"
+  fi
+}
+
+# ecs: service deployments in the cluster. These include deploys from GitHub
+# and changes from a laptop, such as force-new-deployment or a rollback.
+ecs_rows() {
+  local service_arns arn index=0
+  local workers=()
+
+  if ! bounded aws ecs list-services --cluster "$cluster" --region "$region" --output json > "$workdir/services.json" 2> "$workdir/services.err"; then
+    warn "ecs: service discovery failed: $(error_category "$workdir/services.err")"
+    return
+  fi
+  valid_json ecs "$workdir/services.json" '(.serviceArns | type == "array") and all(.serviceArns[]; type == "string")' || return 0
+  service_arns="$(jq -r '.serviceArns[]' "$workdir/services.json")"
+
+  for arn in $service_arns; do
+    if [[ "$SECONDS" -ge "$collection_budget" ]]; then
+      warn 'ecs: collection deadline reached before all services were queried'
+      break
+    fi
+    index=$((index + 1))
+    service_deployments "$arn" "$index" &
+    workers+=("$!")
+    if [[ "${#workers[@]}" -eq 4 ]]; then wait_batch; fi
+  done
+  wait_batch
+
+  cat /dev/null "$workdir"/revisions-*.json > "$workdir/revisions.json"
+  if ! cat /dev/null "$workdir"/ecs-*.records | jq -r \
+    --slurpfile revisions "$workdir/revisions.json" \
+    --arg region "$region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+      ([$revisions[].serviceRevisions[]? | {(.serviceRevisionArn): (.taskDefinition | split("/") | last)}]
+        | add // {}) as $task_definitions
+      | if . == "!rejected" then . else checked_row(select(active($since; $end))
+      | (deployment_later_activity // 0) as $last
+      | (if deployment_timing_unknown then " [timing unknown]" else "" end) as $uncertain
+      | ((.startedAt // .createdAt) | epoch) as $t
+      # The target is what ECS tried to deploy, not what a rollback restored.
+      | ($task_definitions[.targetServiceRevisionArn // ""]) as $target
+      | (if $target == null then "task definition unknown"
+         elif (.status // "" | startswith("ROLLBACK_")) then "attempted=" + $target
+         else $target end) as $revision
+      | row($t; "ecs"; (.serviceArn | split("/") | last); .status;
+          ([$revision,
+            (.statusReason | diagnostic("")),
+            "started=\((.startedAt // .createdAt) | epoch | todate)",
+            (if .finishedAt != null then "finished=\(.finishedAt | epoch | todate)" +
+               (if (.finishedAt | epoch) > $end then " (after cutoff)" else "" end) else empty end),
+            (if .stoppedAt != null then "stopped=\(.stoppedAt | epoch | todate)" else empty end),
+            (if .updatedAt != null then "updated=\(.updatedAt | epoch | todate)" else empty end),
+            (if .rollbackStartedAt != null then "rollback started=\(.rollbackStartedAt | epoch | todate)" else empty end),
+            (if $last > $end then "status observed after cutoff; historical status unavailable" else empty end)]
+            | map(select(. != "")) | join(" - ") | . + $uncertain);
+          ([$revision, (.statusReason | diagnostic(""))] | map(select(. != "")) | join(" - ") | . + $uncertain);
+          console("ecs/v2"; $region))) end
+    ' > "$workdir/ecs.parsed"; then
+    warn 'ecs: could not finish parsing deployments'
+  fi
+  if grep -Fq '[timing unknown]' "$workdir/ecs.parsed"; then
+    warn 'ecs: stop or rollback timing unavailable; marked affected deployments [timing unknown]'
+  fi
+  report_rows ecs deployments "$workdir/ecs.parsed"
+}
+
+# Keep the first pass small. Lookups are serial to reduce throttling.
+cloudtrail_events() {
+  printf '%s\n' \
+    "$region ModifyDBCluster" "$region UpdateService" \
+    "$region AuthorizeSecurityGroupIngress" "$region RevokeSecurityGroupIngress" \
+    "$region UpdateFunctionCode20150331v2" "$region PutParameter" \
+    'us-east-1 PutRolePolicy' 'us-east-1 ChangeResourceRecordSets'
+}
+
+cloudtrail_rows() {
+  local lookup_region event_name out failure index=0
+
+  while read -r lookup_region event_name; do
+    if [[ "$SECONDS" -ge "$collection_budget" ]]; then
+      warn 'cloudtrail: collection deadline reached before all event types were queried'
+      break
+    fi
+    index=$((index + 1))
+    out="$workdir/cloudtrail-$index.json"
+    # A failed lookup, for example when CloudTrail throttles it, gives a
+    # warning. The lookups of the other event names still run.
+    if ! bounded aws cloudtrail lookup-events \
+        --lookup-attributes "AttributeKey=EventName,AttributeValue=$event_name" \
+        --start-time "$since_iso" --max-items 50 --end-time "$now_iso" \
+        --region "$lookup_region" --output json > "$out" 2> "$out.err"; then
+      failure="$(error_category "$out.err")"
+      warn "cloudtrail: could not look up $event_name in $lookup_region: $failure"
+      [[ "$failure" != 'collection deadline reached' ]] || break
+      continue
+    fi
+
+    valid_json cloudtrail "$out" '(.Events | type == "array")' || continue
+
+    if jq -e '.NextToken' "$out" >/dev/null; then
+      warn "cloudtrail: more than 50 $event_name events. Showing the events after $(
+        jq -r "$jq_lib"'[.Events[] | try (.EventTime | epoch) catch empty] | min | if . == null then "an unknown time" else strftime("%Y-%m-%d %H:%M UTC") end' "$out"
+      ) only. Use a shorter --since to see all of them."
+    fi
+
+    # Show resource identifiers and status, never request fields or actors.
+    if ! jq -r --arg region "$lookup_region" --argjson since "$since_epoch" --argjson end "$now_epoch" "$jq_lib"'
+      .Events[]
+      # ECS changes Route 53 each time a task starts, to register the task in
+      # Cloud Map. These are not DNS changes by a person, so hide them.
+      | checked_row(select(.Username != "ecs-service-discovery-provisioning")
+      | (.EventTime | epoch) as $t
+      | select($t >= $since)
+      | select($t <= $end)
+      | (.CloudTrailEvent | fromjson
+          | if type == "object" then . else error("expected CloudTrail event object") end) as $event
+      | .EventName as $name
+      | (((.Resources // []) | map(.ResourceName))
+          + (if $name == "PutParameter" then [$event.requestParameters | objects | .name] else [] end)
+          | map(strings | if $name == "PutParameter" then
+              # Keep the parameter path, without the ARN or parameter value.
+              sub("^arn:[^:]+:ssm:[^:]+:[0-9]{12}:parameter/"; "/")
+              | select(length <= 1011 and test("^/?[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"))
+            else
+              (if startswith("arn:") then split(":")[5:] | join(":") else . end)
+              | split("/") | last | select(test("^[A-Za-z0-9_.:-]{1,160}$"))
+            end)
+          | unique | join(" ")) as $summary
+      | row($t; "cloudtrail"; "\(.EventSource | split(".") | first) \(.EventName)";
+          ($event.errorCode // "accepted");
+          ([$summary, "region=\($region)",
+            (if ($event.eventID // .EventId) != null then "eventID=\($event.eventID // .EventId)" else empty end)]
+            | map(select(. != "")) | join(" "));
+          $summary;
+          (console("cloudtrailv2"; $region) + "#/events")))
+    ' "$out" > "$out.parsed" 2>> "$out.err"; then
+      warn "cloudtrail: could not finish parsing $event_name events"
+    fi
+    report_rows cloudtrail "$event_name in $lookup_region" "$out.parsed"
+  done < <(cloudtrail_events)
+}
+
+# Check the AWS session before the AWS sources run. A session for the wrong
+# account would give results for the wrong environment with no error.
+aws_ready() {
+  local actual
+
+  if ! command -v aws >/dev/null 2>&1; then
+    warn "ecs, cloudtrail: skipped. Install the AWS CLI."
+    return 1
+  fi
+  if ! actual="$(bounded aws sts get-caller-identity --region "$region" --query Account --output text 2> "$workdir/sts.err")"; then
+    warn "ecs, cloudtrail: skipped. AWS credentials do not work ($(error_category "$workdir/sts.err")). Check AWS_PROFILE, or run: aws sso login"
+    return 1
+  fi
+  if [[ ! "$actual" =~ ^[0-9]{12}$ ]]; then
+    warn "ecs, cloudtrail: skipped. Could not verify the AWS account. Check AWS_PROFILE."
+    return 1
+  fi
+  if [[ "$actual" != "$account_id" ]]; then
+    warn "ecs, cloudtrail: skipped. AWS credentials are for account $actual, but $environment is account $account_id. Set AWS_PROFILE for $environment."
+    return 1
+  fi
+}
+
+# Each source writes its own rows. Start GitHub before checking AWS so a
+# slow credential check does not consume GitHub's share of the deadline.
+collect_source() {
+  local source="$1" pid
+  "${source}_rows" > "$workdir/rows-$source.tsv" 2> "$workdir/$source.err" &
+  pid=$!
+  if ! wait "$pid"; then
+    warn "$source: failed: $(error_category "$workdir/$source.err")"
+  fi
+}
+
+SECONDS=0
+printf 'Collecting recent changes for %s (up to %s seconds for requests) ...\n' "$environment" "$collection_budget" >&2
+collect_source github &
+pids=("$!")
+if aws_ready; then
+  for source in ecs cloudtrail; do
+    collect_source "$source" &
+    pids+=("$!")
+  done
+else
+  for source in ecs cloudtrail; do echo skipped > "$workdir/$source.state"; done
+fi
+for pid in "${pids[@]}"; do wait "$pid"; done
+cat /dev/null "$workdir"/rows-*.tsv > "$workdir/rows.tsv"
+
+now_text="$(jq -nr --argjson t "$now_epoch" '$t | strftime("%Y-%m-%d %H:%M")')"
+since_text="$(jq -nr --argjson t "$since_epoch" '$t | strftime("%Y-%m-%d %H:%M")')"
+echo "Changes to $environment from $since_text to $now_text UTC (last $since)"
+[[ "$verbose" -eq 0 ]] || echo "Fixed window: $since_iso to $now_iso"
+echo
+
+echo "Source summary (matching events; complete means supported queries completed):"
+for source in github ecs cloudtrail; do
+  state=complete
+  reason=""
+  count=0
+  [[ ! -f "$workdir/rows-$source.tsv" ]] || count="$(wc -l < "$workdir/rows-$source.tsv" | tr -d ' ')"
+  if [[ -f "$workdir/$source.state" ]]; then
+    state="$(< "$workdir/$source.state")"
+  elif grep -q "^$source:" "$workdir/warnings" 2>/dev/null; then
+    state=unavailable
+    [[ ! -s "$workdir/$source.ok" ]] || state=partial
+  fi
+  if [[ "$state" != complete ]]; then
+    reason="$(grep -m 1 "^$source:" "$workdir/warnings" || true)"
+    if [[ -z "$reason" && "$source" != github ]]; then
+      reason="$(grep -m 1 '^ecs, cloudtrail:' "$workdir/warnings" || true)"
+    fi
+  fi
+  printf '  %-10s %-11s %s events%s\n' "$source" "$state" "$count" "${reason:+ - $reason}" \
+    | jq -Rr 'gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; " ")'
+done
+echo
+echo "Timeline (newest first; deployments can start before the window):"
+
+if [[ -s "$workdir/rows.tsv" ]]; then
+  sort -t $'\t' -k1,1nr "$workdir/rows.tsv" | awk -F '\t' -v verbose="$verbose" '
+    BEGIN { print "TIME (UTC)        SOURCE      STATUS / WHAT" }
+    {
+      printf "%s  %-10s  %s / %s\n", $2, $3, $5, $4
+      detail = verbose ? $6 : $7
+      if (detail != "-") printf "  %s\n", detail
+      if (verbose) printf "  %s\n", ($8 == "-" ? "Evidence unavailable" : $8)
+    }'
+else
+  echo "No matching changes were found in the available sources."
+fi
+
+printf '\n%s\n' 'CloudTrail accepted means AWS accepted the request, not that it completed.' \
+  'Complete means the selected queries finished, not that nothing else changed.' \
+  'Check the Incident Triage Playbook for other changes: https://transformuk.atlassian.net/wiki/spaces/HO/pages/22703636484/Incident+Triage+Playbook'
+
+if [[ -s "$workdir/warnings" ]]; then
+  echo >&2
+  if [[ "$verbose" -eq 1 ]]; then
+    sort "$workdir/warnings" | jq -Rr 'gsub("[\u0000-\u001f\u007f-\u009f]"; " ")' >&2
+  else
+    echo "Incomplete coverage. See source summary; --verbose shows all warnings." >&2
+  fi
+  exit 1
+fi

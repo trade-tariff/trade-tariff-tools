@@ -392,3 +392,27 @@ FPO_API_KEY_PRODUCTION=KEY ./bin/healthcheck production   # also checks FPO sear
 Replace `KEY` with the FPO search API key. An FPO API key works in one environment only, so each environment has its own variable: `FPO_API_KEY_DEVELOPMENT`, `FPO_API_KEY_STAGING` or `FPO_API_KEY_PRODUCTION`. The command sends each key only to its own environment. If an environment has no key, the command skips its FPO search check.
 
 The command exits with 1 if any check fails. A failed row shows the CloudFront `x-cache` header when there is one. `Hit from cloudfront` means CloudFront cached an error.
+
+### 7. `bin/recent-changes`
+
+Shows a UTC timeline for the first minutes of an incident. It is read-only and does not identify the cause. Use the [Incident Triage Playbook](https://transformuk.atlassian.net/wiki/spaces/HO/pages/22703636484/Incident+Triage+Playbook) for follow-up.
+
+```bash
+bin/recent-changes                         # production, last 2 hours
+bin/recent-changes staging --since 30m
+bin/recent-changes development --verbose   # timestamps, evidence URLs and all warnings
+```
+
+The command needs `jq`. GitHub needs `gh` with Actions access. ECS and CloudTrail need `aws` and a read-only role in the selected account. Use `AWS_PROFILE` if needed. A credential failure or account mismatch skips AWS but still allows GitHub results.
+
+| Source | What it checks |
+| --- | --- |
+| GitHub | `deploy-to-<env>.yml` runs in visible, non-archived `trade-tariff` repositories. Development also checks `deploy-to-development-full.yml`. It looks back up to 30 days before the window to find re-runs. A workflow run does not prove that Terraform applied changes. |
+| ECS | Service deployments, including rollbacks, up to five pages per service and seven days before the window. `attempted=` is the target task definition, not the one restored. `[timing unknown]` means AWS did not supply usable stop or rollback timing. `[after cutoff*]` marks a later status, not the status at the cutoff. |
+| CloudTrail | Up to 50 results per event name. `eu-west-2`: `ModifyDBCluster`, `UpdateService`, `AuthorizeSecurityGroupIngress`, `RevokeSecurityGroupIngress`, `UpdateFunctionCode20150331v2` (Lambda code updates), `PutParameter`. `us-east-1`: `PutRolePolicy` and `ChangeResourceRecordSets`. `accepted` means AWS accepted the request, not that it completed. |
+
+Parameter Store changes show the parameter path when available, never its value.
+
+**Not covered:** RDS event history, SQL changes, job activity, other workflow names, and AWS API calls outside the list. Those include IAM role attachments and trust changes, security group egress changes, Lambda configuration, target group changes and Secrets Manager updates. Check those separately when relevant.
+
+The report keeps usable results and explains missing coverage. `complete` means the selected queries finished, not that nothing else changed. The request budget defaults to 60 seconds (`RECENT_CHANGES_TIMEOUT=1` to `300`); each request gets at most 30 seconds. `--since` accepts minutes, hours or days, up to `14d`. Exit codes: `0` for complete queries, `1` for skipped, failed or partial coverage, `2` for invalid arguments.
