@@ -128,7 +128,7 @@ jobs:
             echo "ACCOUNT_ID=${ACCOUNT_ID}"
           } >> "$GITHUB_ENV"
 
-      - uses: aws-actions/configure-aws-credentials@v6.3.1
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ env.ROLE_TO_ASSUME }}
           aws-region: ${{ inputs.region }}
