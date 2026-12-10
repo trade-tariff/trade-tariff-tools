@@ -137,7 +137,7 @@ jobs:
           app-name: "${{ inputs.app-name }}"
           environment: "${{ inputs.environment }}"
 
-      - uses: "aws-actions/configure-aws-credentials@v6.3.1"
+      - uses: "aws-actions/configure-aws-credentials@v6.3.2"
         with:
           role-to-assume: "${{ steps.environment-config.outputs.deploy-role-arn }}"
           aws-region: "eu-west-2"
