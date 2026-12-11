@@ -3,6 +3,11 @@ name: Deploy Multiple Apps to ECS
 on:
   workflow_call:
     inputs:
+      app-client-id:
+        description: Client ID of the GitHub App that owns checkout-app-private-key and modules-app-private-key. Leave empty for trade-tariff-pr-bot.
+        type: string
+        required: false
+        default: ''
       environment:
         description: The environment to deploy to
         type: string
@@ -65,6 +70,7 @@ jobs:
       fail-fast: false
     uses: trade-tariff/trade-tariff-tools/.github/workflows/deploy-ecs.yml@main
     with:
+      app-client-id: ${{ inputs.app-client-id }}
       app-name: ${{ matrix.app.name }}
       checkout-ref: ${{ matrix.app.ref }}
       checkout-repo: ${{ matrix.app.repo }}
@@ -84,6 +90,7 @@ jobs:
     uses: trade-tariff/trade-tariff-tools/.github/workflows/e2e-tests.yml@main
     needs: deploy-all
     with:
+      app-client-id: ${{ inputs.app-client-id }}
       test-environment: ${{ inputs.environment }}
     secrets:
       basic_password: ${{ secrets.basic-password }}

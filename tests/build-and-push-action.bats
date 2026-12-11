@@ -356,7 +356,7 @@ multi_arch_manifest='{"manifests":[{"platform":{"os":"linux","architecture":"amd
       abort "build must run on amd64" unless jobs.fetch("build").fetch("runs-on") == "ubuntu-latest"
       abort "configure must output the commit it checked out" unless configure.dig("outputs", "actual_ref") == "${{ steps.config.outputs.commit_sha }}"
       jobs.reject { |name, _| name == "configure" }.each do |name, job|
-        job.fetch("steps", []).select { |s| s.fetch("uses", "").include?("/checkout-application-repository@") }.each do |s|
+        job.fetch("steps", []).select { |s| s.fetch("uses", "").include?("/checkout-application-repository@") && s.dig("with", "path") != ".trade-tariff-tools" }.each do |s|
           abort "#{name} must check out the configure commit" unless s.dig("with", "ref") == "${{ needs.configure.outputs.actual_ref }}"
         end
       end

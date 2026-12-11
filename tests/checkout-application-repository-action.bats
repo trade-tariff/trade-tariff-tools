@@ -71,15 +71,16 @@ setup() {
   local name file
   for name in deploy-ecs deploy-ecs-v2; do
     file="$workflows/$name.yml"
+    # Six app repo checkouts and the tools self-checkout.
     run grep -c -F "$new_action" "$file"
-    [ "$output" -eq 6 ]
+    [ "$output" -eq 7 ]
     # Count only the client-id inputs of the checkout action steps, not the
     # one that goes to the Terraform modules action.
     run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID/) c++} END {print c + 0}' "$file"
-    [ "$output" -eq 6 ]
+    [ "$output" -eq 7 ]
     # One more for the PR lookup token in the notify job.
     run grep -c -E '^[[:space:]]+private-key: .*secrets\.checkout-app-private-key' "$file"
-    [ "$output" -eq 7 ]
+    [ "$output" -eq 8 ]
   done
 
   file="$workflows/destroy-ecs.yml"
@@ -91,11 +92,38 @@ setup() {
   [ "$output" -eq 1 ]
 }
 
-@test "the workflows keep the tools self-checkout on the default token" {
-  run grep -c 'actions/checkout@' "$workflows/deploy-ecs.yml"
-  [ "$output" -eq 1 ]
-  run grep -c 'actions/checkout@' "$workflows/deploy-ecs-v2.yml"
-  [ "$output" -eq 1 ]
+@test "the tools self-checkout uses the checkout action, so it works when tools is internal" {
+  local name file
+  for name in deploy-ecs deploy-ecs-v2; do
+    file="$workflows/$name.yml"
+    run grep -c 'actions/checkout@' "$file"
+    [ "$output" -eq 0 ]
+    run grep -c -E '^[[:space:]]+path: "?\.trade-tariff-tools"?$' "$file"
+    [ "$output" -eq 1 ]
+  done
+}
+
+@test "every App client ID in the shared workflows can come from the caller" {
+  local name file
+  for name in deploy-ecs deploy-ecs-v2 deploy-multi-ecs deploy-multi-ecs-v2 destroy-ecs e2e-tests e2e-tests-v2; do
+    file="$workflows/$name.yml"
+    run grep -Fx -A 3 '      app-client-id:' "$file"
+    assert_contains "$output" 'required: false'
+    run grep -E 'vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID' "$file"
+    if [ "$status" -eq 0 ]; then
+      run grep -vE 'inputs\.app-client-id \|\| vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID' <<< "$output"
+      [ -z "$output" ] || fail "$name has a client ID that ignores app-client-id: $output"
+    fi
+  done
+}
+
+@test "the multi-app and deploy workflows forward app-client-id to the workflows they call" {
+  local name file
+  for name in deploy-ecs deploy-ecs-v2 deploy-multi-ecs deploy-multi-ecs-v2; do
+    file="$workflows/$name.yml"
+    run grep -c -E '^      app-client-id: "?\$\{\{ inputs\.app-client-id \}\}"?$' "$file"
+    [ "$output" -ge 1 ] || fail "$name does not forward app-client-id"
+  done
 }
 
 @test "the workflows declare the checkout secrets as optional" {

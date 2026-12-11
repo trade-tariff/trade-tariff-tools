@@ -9,6 +9,10 @@ inputs:
     description: 'The git ref to check out. Leave empty to use the default of actions/checkout. For the calling repository, the default is the ref or commit that started the workflow. This can be a feature branch or a pull request merge commit. For another repository, the default is the default branch of that repository.'
     required: false
     default: ''
+  path:
+    description: 'The path under the workspace to check out into. Leave empty for the workspace root.'
+    required: false
+    default: ''
   fetch-depth:
     description: 'The number of commits to fetch. 0 fetches all history.'
     required: false
@@ -39,7 +43,7 @@ runs:
     - name: Check the client ID
       if: ${{ inputs.client-id == '' && inputs.private-key != '' && inputs.repository != github.repository }}
       shell: bash
-      run: echo "::error::A private key was given but the client ID is empty. Check that the org-level TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID variable is visible to this repository." && exit 1
+      run: echo "::error::A private key was given but the client ID is empty. Check that the org-level client ID variable for this App is visible to this repository." && exit 1
 
     # The calling repo can always read itself, so it needs no app token. The
     # token can only read the one repo. The action masks it and revokes it when
@@ -59,5 +63,6 @@ runs:
       with:
         repository: ${{ inputs.repository }}
         ref: ${{ inputs.ref }}
+        path: ${{ inputs.path }}
         fetch-depth: ${{ inputs.fetch-depth }}
         token: ${{ steps.token.outputs.token || github.token }}
