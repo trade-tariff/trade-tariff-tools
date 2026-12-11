@@ -396,7 +396,7 @@ jobs:
           fi
 
       - id: "pr-token"
-        if: "${{ env.HAS_CHECKOUT_APP_KEY == 'true' && inputs.app-client-id == '' }}"
+        if: "${{ env.HAS_CHECKOUT_APP_KEY == 'true' }}"
         continue-on-error: true
         uses: "actions/create-github-app-token@v3.4.0"
         with:

@@ -425,7 +425,7 @@ STUB
       abort "notify must set HAS_CHECKOUT_APP_KEY from the secret" unless notify.dig("env", "HAS_CHECKOUT_APP_KEY") == flag
       step = notify.fetch("steps").find { |s| s["id"] == "pr-token" }
       condition = step.fetch("if", "").delete_prefix("${{ ").delete_suffix(" }}")
-      abort "pr-token must run only with the pr-bot key" unless condition == "env.HAS_CHECKOUT_APP_KEY == #{39.chr}true#{39.chr} && inputs.app-client-id == #{39.chr}#{39.chr}"
+      abort "pr-token must run only with the app key" unless condition == "env.HAS_CHECKOUT_APP_KEY == #{39.chr}true#{39.chr}"
       abort "pr-token must stay optional" unless step["continue-on-error"] == true
       pr_info = notify.fetch("steps").find { |s| s["id"] == "pr-info" }
       abort "pr-info must fall back to github.token" unless pr_info.dig("env", "GH_TOKEN") == "${{ steps.pr-token.outputs.token || github.token }}"
