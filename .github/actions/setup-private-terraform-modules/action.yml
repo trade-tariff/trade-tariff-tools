@@ -17,7 +17,7 @@ runs:
     - name: Check the client ID
       if: ${{ inputs.client-id == '' && inputs.private-key != '' }}
       shell: bash
-      run: echo "::error::A private key was given but the client ID is empty. Check that the org-level TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID variable is visible to this repository." && exit 1
+      run: echo "::error::A private key was given but the client ID is empty. Check that the org-level client ID variable for this App is visible to this repository." && exit 1
 
     # The token can only read the one modules repo. The action masks it and
     # revokes it when the job ends.
@@ -31,6 +31,11 @@ runs:
         owner: trade-tariff
         repositories: trade-tariff-platform-terraform-modules
         permission-contents: read
+
+    - name: Explain a failed token request
+      if: ${{ failure() && steps.token.outcome == 'failure' }}
+      shell: bash
+      run: echo "::error::The token request failed. The client ID and the private key must belong to the same GitHub App, and that App must be installed on trade-tariff/trade-tariff-platform-terraform-modules." && exit 1
 
     # Only URLs for the modules repo are rewritten, so the token is never sent
     # to any other repo or host.

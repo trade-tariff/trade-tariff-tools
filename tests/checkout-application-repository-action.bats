@@ -160,3 +160,13 @@ setup() {
     [ "$output" -eq 0 ] || fail "$name still names an app ID secret"
   done
 }
+
+@test "the token actions explain a failed token request" {
+  local action
+  for action in checkout-application-repository setup-private-terraform-modules; do
+    run grep -F "if: \${{ failure() && steps.token.outcome == 'failure' }}" "$repo_root/.github/actions/$action/action.yml"
+    [ "$status" -eq 0 ] || fail "$action does not explain a failed token request"
+    run grep -F 'must belong to the same GitHub App' "$repo_root/.github/actions/$action/action.yml"
+    [ "$status" -eq 0 ] || fail "$action does not name the cause"
+  done
+}
