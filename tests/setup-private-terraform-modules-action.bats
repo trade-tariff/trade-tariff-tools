@@ -129,7 +129,7 @@ first_line_of() {
 
 @test "destroy-ecs passes the client ID variable and the key secret to terraform-destroy" {
   local file="$repo_root/.github/workflows/destroy-ecs.yml"
-  run grep -F 'modules-client-id: ${{ vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}' "$file"
+  run grep -F 'modules-client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}' "$file"
   [ "$status" -eq 0 ]
   run grep -F 'modules-app-private-key: ${{ secrets.modules-app-private-key }}' "$file"
   [ "$status" -eq 0 ]

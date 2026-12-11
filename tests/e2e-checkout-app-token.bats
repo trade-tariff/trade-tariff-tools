@@ -33,7 +33,7 @@ setup() {
 @test "both e2e workflows pass the client ID variable and the key secret to the action" {
   local workflow
   for workflow in e2e-tests e2e-tests-v2; do
-    run grep -E 'client-id: "?\$\{\{ vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID \}\}' "$workflows/$workflow.yml"
+    run grep -E 'client-id: "?\$\{\{ inputs\.app-client-id \|\| vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID \}\}' "$workflows/$workflow.yml"
     [ "$status" -eq 0 ]
     run grep -F 'secrets.checkout-app-private-key' "$workflows/$workflow.yml"
     [ "$status" -eq 0 ]
