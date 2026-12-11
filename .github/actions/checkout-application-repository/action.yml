@@ -59,6 +59,11 @@ runs:
         repositories: ${{ steps.target.outputs.name }}
         permission-contents: read
 
+    - name: Explain a failed token request
+      if: ${{ failure() && steps.token.outcome == 'failure' }}
+      shell: bash
+      run: echo "::error::The token request failed. The client ID and the private key must belong to the same GitHub App, and that App must be installed on ${{ inputs.repository }}." && exit 1
+
     - uses: actions/checkout@v7.0.1
       with:
         repository: ${{ inputs.repository }}

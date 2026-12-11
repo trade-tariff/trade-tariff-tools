@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       app-client-id:
-        description: Client ID of the GitHub App that owns checkout-app-private-key. Leave empty for trade-tariff-pr-bot.
+        description: Client ID of the GitHub App that owns checkout-app-private-key. Set it together with a key from the same App. Leave empty for trade-tariff-pr-bot.
         type: string
         required: false
         default: ''
