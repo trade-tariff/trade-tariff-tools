@@ -3,6 +3,11 @@ name: e2e-tests
 on:
   workflow_call:
     inputs:
+      app-client-id:
+        description: Client ID of the GitHub App that owns checkout-app-private-key. Leave empty for trade-tariff-pr-bot.
+        type: string
+        required: false
+        default: ''
       test-environment:
         description: 'The e2e-test environment to run against'
         type: string
@@ -62,7 +67,7 @@ jobs:
         with:
           repository: trade-tariff/trade-tariff-e2e-tests
           ref: ${{ inputs.ref }}
-          client-id: ${{ vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
           private-key: ${{ secrets.checkout-app-private-key }}
 
       - uses: actions/setup-node@v7.2.0
