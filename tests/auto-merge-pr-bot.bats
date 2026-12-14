@@ -10,12 +10,13 @@ setup() {
   export GITHUB_OUTPUT="$tmpdir/output"
   export GH_ARGS="$tmpdir/gh-args"
   export REPOSITORY=trade-tariff/example
-  export GH_PR_NUMBER=42
+  export GH_PULLS_JSON='[{"number":42,"headRefOid":"abc123","headRepository":{"name":"example"},"headRepositoryOwner":{"login":"trade-tariff"}}]'
 
   cat > "$stub_bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$GH_ARGS"
-printf '%s\n' "$GH_PR_NUMBER"
+[[ -n "${GH_FAIL:-}" ]] && exit 1
+printf '%s\n' "$GH_PULLS_JSON"
 STUB
   chmod +x "$stub_bin/gh"
 }
@@ -40,16 +41,52 @@ step_value() {
   [ ! -e "$GH_ARGS" ]
 }
 
-@test "a successful workflow_run finds the open pull request of the literal branch" {
-  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH='feature/$(echo INJECTED)' "$script"
+@test "a successful workflow_run finds the open pull request of the run head" {
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH='feature/$(echo INJECTED)' HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
 
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = "number=42" ]
-  [ "$(cat "$GH_ARGS")" = "$(printf '%s\n' pr list --repo trade-tariff/example --head 'feature/$(echo INJECTED)' --state open --json number -q '.[0].number')" ]
+  [ "$(cat "$GH_ARGS")" = "$(printf '%s\n' pr list --repo trade-tariff/example --head 'feature/$(echo INJECTED)' --state open --json number,headRefOid,headRepository,headRepositoryOwner)" ]
+}
+
+@test "a fork pull request with the same branch name does not match" {
+  export GH_PULLS_JSON='[{"number":7,"headRefOid":"abc123","headRepository":{"name":"example"},"headRepositoryOwner":{"login":"someone"}},{"number":42,"headRefOid":"abc123","headRepository":{"name":"example"},"headRepositoryOwner":{"login":"trade-tariff"}}]'
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=42" ]
+}
+
+@test "a pull request with a different head commit does not match" {
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=def456 HEAD_REPOSITORY=trade-tariff/example "$script"
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+}
+
+@test "more than one matching pull request skips the event" {
+  export GH_PULLS_JSON='[{"number":7,"headRefOid":"abc123","headRepository":{"name":"example"},"headRepositoryOwner":{"login":"trade-tariff"}},{"number":42,"headRefOid":"abc123","headRepository":{"name":"example"},"headRepositoryOwner":{"login":"trade-tariff"}}]'
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+  assert_contains "$output" "More than one open pull request matches"
+}
+
+@test "a workflow_run without the head commit or repository skips the lookup" {
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_REPOSITORY=trade-tariff/example "$script"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+
+  : > "$GITHUB_OUTPUT"
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=abc123 "$script"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+  [ ! -e "$GH_ARGS" ]
 }
 
 @test "an unsuccessful workflow_run skips the lookup" {
-  run env EVENT_NAME=workflow_run RUN_CONCLUSION=failure HEAD_BRANCH=feature "$script"
+  run env EVENT_NAME=workflow_run RUN_CONCLUSION=failure HEAD_BRANCH=feature HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
 
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
@@ -57,10 +94,22 @@ step_value() {
 }
 
 @test "a workflow_run without an open pull request gives an empty number" {
-  GH_PR_NUMBER=null run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature "$script"
+  GH_PULLS_JSON='[]' run env EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
 
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+}
+
+@test "a failed pull request lookup gives an empty number" {
+  run env GH_FAIL=1 EVENT_NAME=workflow_run RUN_CONCLUSION=success HEAD_BRANCH=feature HEAD_SHA=abc123 HEAD_REPOSITORY=trade-tariff/example "$script"
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=" ]
+}
+
+@test "the action passes the run head commit and repository to the script" {
+  [ "$(step_value pr env.HEAD_SHA)" = '${{ github.event.workflow_run.head_sha }}' ]
+  [ "$(step_value pr env.HEAD_REPOSITORY)" = '${{ github.event.workflow_run.head_repository.full_name }}' ]
 }
 
 @test "pull_request and pull_request_review events give an empty number" {
