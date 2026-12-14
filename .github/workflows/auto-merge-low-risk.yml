@@ -19,12 +19,24 @@ on:
         type: string
         required: false
         default: ci.yml
+      environment:
+        description: >-
+          Environment that holds the TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY
+          secret, for example pr-bot. When it is set, the job reads the key from
+          the environment and ignores pr-bot-app-private-key. Only events that
+          run from a branch that the environment allows can read the key, so
+          use pull_request_target and workflow_run, not pull_request or
+          pull_request_review. Leave it empty to use pr-bot-app-private-key.
+        type: string
+        required: false
+        default: ""
 
     secrets:
       pr-bot-app-private-key:
         description: >-
           trade-tariff-pr-bot GitHub App private key, from the org-level
-          TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret.
+          TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret. Not used when the
+          environment input is set.
         required: false
 
 permissions:
@@ -39,22 +51,33 @@ jobs:
     # gets the Actions secrets and handles Dependabot pull requests.
     if: >-
       (github.event_name == 'workflow_run' || github.actor != 'dependabot[bot]') &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') ||
+      !github.event.pull_request.draft) &&
       (github.event_name != 'pull_request_review' ||
       github.event.review.user.login == 'copilot' ||
       github.event.review.user.login == 'copilot-pull-request-reviewer' ||
       github.event.review.user.login == 'copilot-pull-request-reviewer[bot]' ||
       github.event.review.user.login == 'github-copilot[bot]')
     runs-on: ubuntu-latest
+    # An empty name runs the job without an environment.
+    environment: ${{ inputs.environment }}
     env:
       # A boolean, not a value: the secrets context is unavailable to a step `if:`.
+      # With an environment, only the environment secret counts, so a missing
+      # environment secret fails here and never falls back to the org secret.
       PR_BOT_APP_CONFIGURED: >-
-        ${{ secrets['pr-bot-app-private-key'] != '' }}
+        ${{ inputs.environment != '' && secrets.TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY != '' ||
+        inputs.environment == '' && secrets['pr-bot-app-private-key'] != '' }}
+      ENVIRONMENT_NAME: ${{ inputs.environment }}
     steps:
       - name: Fail fast when no credentials were passed
         if: env.PR_BOT_APP_CONFIGURED != 'true'
         run: |
-          echo "::error::No credentials passed to auto-merge-low-risk.yml. Pass pr-bot-app-private-key from the org-level TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret."
+          if [[ -n "$ENVIRONMENT_NAME" ]]; then
+            echo "::error::The $ENVIRONMENT_NAME environment has no TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret."
+          else
+            echo "::error::No credentials passed to auto-merge-low-risk.yml. Pass pr-bot-app-private-key from the org-level TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret, or set the environment input."
+          fi
           exit 1
 
       - name: Fail fast when the client ID variable is empty
@@ -69,7 +92,7 @@ jobs:
         uses: actions/create-github-app-token@v3.4.0
         with:
           client-id: ${{ vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
-          private-key: ${{ secrets['pr-bot-app-private-key'] }}
+          private-key: ${{ inputs.environment != '' && secrets.TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY || secrets['pr-bot-app-private-key'] }}
           permission-actions: read
           permission-checks: read
           permission-contents: write
@@ -84,7 +107,7 @@ jobs:
           set -euo pipefail
 
           case "${{ github.event_name }}" in
-            pull_request|pull_request_review)
+            pull_request|pull_request_target|pull_request_review)
               echo "number=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
               ;;
             workflow_run)

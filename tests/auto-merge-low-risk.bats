@@ -694,7 +694,7 @@ EOF
   run grep -F 'client-id: ${{ vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}' "$workflow"
   [ "$status" -eq 0 ]
 
-  run grep -F "private-key: \${{ secrets['pr-bot-app-private-key'] }}" "$workflow"
+  run grep -F "private-key: \${{ inputs.environment != '' && secrets.TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY || secrets['pr-bot-app-private-key'] }}" "$workflow"
   [ "$status" -eq 0 ]
 
   # No `repositories:` input, so the installation token is scoped to the

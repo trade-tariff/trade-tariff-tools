@@ -88,7 +88,7 @@ run_resolver() {
 }
 
 @test "PR and review events use their PR number without a branch lookup" {
-  for event_name in pull_request pull_request_review; do
+  for event_name in pull_request pull_request_target pull_request_review; do
     : > "$GITHUB_OUTPUT"
     run_resolver
 
