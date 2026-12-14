@@ -1,6 +1,0 @@
-paths:
-  .github/workflows/auto-merge-low-risk.yml:
-    ignore:
-      # A job with an environment can read the environment secrets. actionlint
-      # knows only the secrets that workflow_call declares.
-      - 'property "trade_tariff_pr_bot_github_app_private_key" is not defined'

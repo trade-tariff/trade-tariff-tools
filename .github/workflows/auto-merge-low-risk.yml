@@ -38,6 +38,12 @@ on:
           TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY secret. Not used when the
           environment input is set.
         required: false
+      TRADE_TARIFF_PR_BOT_GITHUB_APP_PRIVATE_KEY:
+        description: >-
+          Do not pass this secret. When the environment input is set, GitHub
+          reads it from the environment. A reusable workflow sees an
+          environment secret only when workflow_call declares it.
+        required: false
 
 permissions:
   actions: read
