@@ -49,5 +49,5 @@ done
 for platform in ${PLATFORMS//,/ }; do
   echo "::notice::Scanning $SOURCE_IMAGE for $platform"
   trivy image --image-src remote --platform "$platform" \
-    --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "$SOURCE_IMAGE"
+    --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --timeout 15m "$SOURCE_IMAGE"
 done

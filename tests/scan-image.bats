@@ -29,8 +29,8 @@ source_image="123456789012.dkr.ecr.eu-west-2.amazonaws.com/tariff-admin-producti
 
   [ "$status" -eq 0 ]
   [ "$(cat "$tmpdir/trivy-calls.txt")" = "$(printf '%s\n' \
-    "image --image-src remote --platform linux/amd64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 $source_image" \
-    "image --image-src remote --platform linux/arm64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 $source_image")" ]
+    "image --image-src remote --platform linux/amd64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --timeout 15m $source_image" \
+    "image --image-src remote --platform linux/arm64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --timeout 15m $source_image")" ]
 }
 
 @test "fails when the first platform has findings and does not scan the rest" {
