@@ -2,9 +2,16 @@ name: Auto-merge low-risk PR with trade-tariff-pr-bot
 description: >-
   Mint a trade-tariff-pr-bot token and run auto-merge-low-risk for the pull
   request of the current event. Use it in a job with `environment: pr-bot`
-  that runs on pull_request_target or workflow_run. These events run from the
-  default branch, so the environment lets the job read the key. Never check
-  out pull request code in that job.
+  that runs on pull_request_target, workflow_run, schedule or
+  workflow_dispatch. These events run from the default branch, so the
+  environment lets the job read the key. Never check out pull request code in
+  that job.
+  On schedule and workflow_dispatch, the action checks the open, non-draft
+  pull requests that have the label, oldest first, up to max-pull-requests.
+  This merges a pull request when the Copilot review arrives after CI, because
+  review events that Copilot starts do not run. Set how often this happens with
+  the cron of the caller, for example `cron: "7,22,37,52 * * * *"` for every
+  15 minutes. Use minutes other than 0 to avoid the busy start of each hour.
 
 inputs:
   client-id:
@@ -25,6 +32,10 @@ inputs:
     description: Workflow file that must succeed for the current pull request head.
     required: false
     default: ci.yml
+  max-pull-requests:
+    description: Maximum number of pull requests that one schedule or workflow_dispatch run checks.
+    required: false
+    default: '5'
 
 runs:
   using: composite
@@ -41,12 +52,16 @@ runs:
         DRAFT: ${{ github.event.pull_request.draft }}
       run: |
         skip=false
-        if [[ "$EVENT_NAME" != "workflow_run" && "$ACTOR" == "dependabot[bot]" ]]; then
+        sweep=false
+        if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+          sweep=true
+        elif [[ "$EVENT_NAME" != "workflow_run" && "$ACTOR" == "dependabot[bot]" ]]; then
           skip=true
         elif [[ "$EVENT_NAME" == "pull_request_target" && "$DRAFT" == "true" ]]; then
           skip=true
         fi
         echo "skip=$skip" >> "$GITHUB_OUTPUT"
+        echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
 
     - name: Fail fast when the key or client ID is empty
       if: steps.event.outputs.skip != 'true' && (inputs.private-key == '' || inputs.client-id == '')
@@ -69,7 +84,7 @@ runs:
 
     - name: Find the pull request
       id: pr
-      if: steps.event.outputs.skip != 'true'
+      if: steps.event.outputs.skip != 'true' && steps.event.outputs.sweep != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -93,3 +108,48 @@ runs:
         github-app-token: ${{ steps.app-token.outputs.token }}
         pull-request-event-action: ${{ github.event.action }}
         pull-request-event-label: ${{ github.event.label.name }}
+
+    - name: List the pull requests to check
+      id: list
+      if: steps.event.outputs.skip != 'true' && steps.event.outputs.sweep == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        LABEL: ${{ inputs.label }}
+        MAX_PULL_REQUESTS: ${{ inputs.max-pull-requests }}
+      run: '"${{ github.action_path }}/list-pull-requests.sh"'
+
+    # Use auto-merge.sh from the same ref as this action. A failure for one
+    # pull request does not stop the checks for the others.
+    - name: Auto-merge each pull request when requirements are met
+      if: steps.event.outputs.skip != 'true' && steps.list.outputs.numbers != ''
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        NUMBERS: ${{ steps.list.outputs.numbers }}
+        AUTO_MERGE_LABEL: ${{ inputs.label }}
+        AUTO_MERGE_METHOD: ${{ inputs.merge-method }}
+        REQUIRED_WORKFLOW: ${{ inputs.required-workflow }}
+      run: |
+        set -euo pipefail
+        orchestrator="$GITHUB_ACTION_PATH/../auto-merge-low-risk/auto-merge.sh"
+        failed=()
+        read -ra numbers <<< "$NUMBERS"
+        for number in "${numbers[@]}"; do
+          echo "::group::Pull request #$number"
+          if ! "$orchestrator" \
+            --repo "$REPOSITORY" \
+            --pr "$number" \
+            --label "$AUTO_MERGE_LABEL" \
+            --merge-method "$AUTO_MERGE_METHOD" \
+            --required-workflow "$REQUIRED_WORKFLOW"; then
+            failed+=("#$number")
+          fi
+          echo "::endgroup::"
+        done
+        if [[ "${#failed[@]}" -gt 0 ]]; then
+          echo "::error::Auto-merge failed for ${failed[*]}."
+          exit 1
+        fi

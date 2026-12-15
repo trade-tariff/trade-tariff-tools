@@ -170,3 +170,95 @@ step_value() {
   run grep -E 'github\.token|secrets\.' "$action"
   [ "$status" -ne 0 ]
 }
+
+list_script() {
+  env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS="${MAX:-5}" \
+    "$repo_root/.github/actions/auto-merge-pr-bot/list-pull-requests.sh"
+}
+
+@test "the list mode gives no numbers when no pull request has the label" {
+  GH_PULLS_JSON='[]' run list_script
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "numbers=" ]
+  [ "$(cat "$GH_ARGS")" = "$(printf '%s\n' pr list --repo trade-tariff/example --state open --label low-risk --limit 100 --json number,isDraft)" ]
+}
+
+@test "the list mode gives one matching pull request" {
+  GH_PULLS_JSON='[{"number":42,"isDraft":false}]' run list_script
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "numbers=42" ]
+}
+
+@test "the list mode skips draft pull requests and gives the oldest first" {
+  GH_PULLS_JSON='[{"number":50,"isDraft":false},{"number":45,"isDraft":true},{"number":42,"isDraft":false}]' run list_script
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "numbers=42 50" ]
+}
+
+@test "the list mode stops at the maximum number of pull requests" {
+  GH_PULLS_JSON='[{"number":3,"isDraft":false},{"number":1,"isDraft":false},{"number":2,"isDraft":false}]' MAX=2 run list_script
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "numbers=1 2" ]
+}
+
+@test "a failed list gives no numbers" {
+  GH_FAIL=1 run list_script
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$GITHUB_OUTPUT")" = "numbers=" ]
+  assert_contains "$output" "Unable to list open pull requests"
+}
+
+@test "the list mode needs a positive maximum and its environment" {
+  MAX=0 run list_script
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "MAX_PULL_REQUESTS must be a positive whole number"
+
+  for name in GITHUB_OUTPUT REPOSITORY LABEL; do
+    run env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS=5 "$name=" \
+      "$repo_root/.github/actions/auto-merge-pr-bot/list-pull-requests.sh"
+    [ "$status" -eq 2 ]
+    assert_contains "$output" "Missing required environment variable: $name"
+  done
+}
+
+@test "schedule and workflow_dispatch use the list mode, other events do not" {
+  run step_value event run
+  [ "$status" -eq 0 ]
+  assert_contains "$output" '"$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch"'
+
+  [ "$(step_value pr if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep != 'true'" ]
+  [ "$(step_value list if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep == 'true'" ]
+}
+
+@test "the list mode runs the merge gates only when it finds pull requests" {
+  step="Auto-merge each pull request when requirements are met"
+  [ "$(step_value "$step" if)" = "steps.event.outputs.skip != 'true' && steps.list.outputs.numbers != ''" ]
+  [ "$(step_value "$step" env.GITHUB_TOKEN)" = '${{ steps.app-token.outputs.token }}' ]
+  assert_contains "$(step_value "$step" run)" '$GITHUB_ACTION_PATH/../auto-merge-low-risk/auto-merge.sh'
+}
+
+@test "the sweep loop checks every pull request and fails after a failed merge" {
+  mkdir -p "$tmpdir/actions/auto-merge-pr-bot" "$tmpdir/actions/auto-merge-low-risk"
+  cat > "$tmpdir/actions/auto-merge-low-risk/auto-merge.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MERGE_ARGS"
+[[ "$4" != "7" ]]
+STUB
+  chmod +x "$tmpdir/actions/auto-merge-low-risk/auto-merge.sh"
+  step_value "Auto-merge each pull request when requirements are met" run > "$tmpdir/loop.sh"
+
+  run env GITHUB_ACTION_PATH="$tmpdir/actions/auto-merge-pr-bot" MERGE_ARGS="$tmpdir/merge-args" \
+    REPOSITORY=trade-tariff/example NUMBERS="7 42" AUTO_MERGE_LABEL=low-risk \
+    AUTO_MERGE_METHOD=squash REQUIRED_WORKFLOW=ci.yml bash "$tmpdir/loop.sh"
+
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "Auto-merge failed for #7."
+  [ "$(cat "$tmpdir/merge-args")" = "$(printf '%s\n' \
+    '--repo trade-tariff/example --pr 7 --label low-risk --merge-method squash --required-workflow ci.yml' \
+    '--repo trade-tariff/example --pr 42 --label low-risk --merge-method squash --required-workflow ci.yml')" ]
+}
