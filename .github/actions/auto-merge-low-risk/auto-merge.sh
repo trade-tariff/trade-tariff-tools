@@ -92,6 +92,17 @@ if ! grep -Fqx "$label" <<< "$labels"; then
   exit 0
 fi
 
+# A person adds one of these labels to stop a merge. The match ignores case.
+blocking_labels=("do not merge" "do-not-merge" "wip")
+while IFS= read -r pr_label; do
+  for blocking_label in "${blocking_labels[@]}"; do
+    if [[ "$(tr '[:upper:]' '[:lower:]' <<< "$pr_label")" == "$blocking_label" ]]; then
+      echo "PR #$pr has the ${pr_label} label; skipping."
+      exit 0
+    fi
+  done
+done <<< "$labels"
+
 expected_head="$(gh pr view "$pr" --repo "$repo" --json headRefOid -q '.headRefOid')"
 
 # Copilot does not review Dependabot pull requests, so the Copilot gate would
