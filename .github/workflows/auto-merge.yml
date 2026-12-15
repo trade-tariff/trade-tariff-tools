@@ -1,7 +1,8 @@
 name: Auto-merge low-risk PRs
 
-# pull_request_target and workflow_run run from the default branch, so the
-# pr-bot environment gives the job its key. Do not check out pull request code.
+# All these events run from the default branch, so the pr-bot environment
+# gives the job its key. The schedule merges a pull request when the Copilot
+# review arrives after CI. Do not check out pull request code.
 on:
   pull_request_target:
     types:
@@ -13,6 +14,9 @@ on:
       - "CI"
     types:
       - completed
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
