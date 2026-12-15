@@ -8,8 +8,8 @@ description: >-
   that job.
   On schedule and workflow_dispatch, the action checks the open, non-draft
   pull requests that have the label, up to max-pull-requests. When more pull
-  requests match, each run starts at a different place in the oldest-first
-  list, so every pull request gets a check.
+  requests match, each run starts at a random place in the oldest-first list,
+  so every pull request gets a check.
   This merges a pull request when the Copilot review arrives after CI, because
   review events that Copilot starts do not run. Set how often this happens with
   the cron of the caller, for example `cron: "7,22,37,52 * * * *"` for every
@@ -120,7 +120,6 @@ runs:
         REPOSITORY: ${{ github.repository }}
         LABEL: ${{ inputs.label }}
         MAX_PULL_REQUESTS: ${{ inputs.max-pull-requests }}
-        RUN_NUMBER: ${{ github.run_number }}
       run: '"${{ github.action_path }}/list-pull-requests.sh"'
 
     # Use auto-merge.sh from the same ref as this action. A failure for one

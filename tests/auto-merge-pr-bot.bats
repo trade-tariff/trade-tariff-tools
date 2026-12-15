@@ -172,7 +172,7 @@ step_value() {
 }
 
 list_script() {
-  env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS="${MAX:-5}" RUN_NUMBER="${RUN:-0}" \
+  env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS="${MAX:-5}" ROTATION_SEED="${SEED:-0}" \
     "$repo_root/.github/actions/auto-merge-pr-bot/list-pull-requests.sh"
 }
 
@@ -205,11 +205,11 @@ list_script() {
   [ "$(cat "$GITHUB_OUTPUT")" = "numbers=1 2" ]
 }
 
-@test "the list mode starts at a different place on each run" {
+@test "the list mode starts at the place that the seed sets" {
   export GH_PULLS_JSON='[{"number":5,"isDraft":false},{"number":4,"isDraft":false},{"number":3,"isDraft":false},{"number":2,"isDraft":false},{"number":1,"isDraft":false}]'
-  for pair in "0:1 2" "1:3 4" "2:5 1" "3:2 3"; do
+  for pair in "0:1 2" "1:2 3" "4:5 1" "7:3 4"; do
     : > "$GITHUB_OUTPUT"
-    MAX=2 RUN="${pair%%:*}" run list_script
+    MAX=2 SEED="${pair%%:*}" run list_script
     [ "$status" -eq 0 ]
     [ "$(cat "$GITHUB_OUTPUT")" = "numbers=${pair#*:}" ]
   done
@@ -228,9 +228,9 @@ list_script() {
   [ "$status" -eq 2 ]
   assert_contains "$output" "MAX_PULL_REQUESTS must be a positive whole number"
 
-  RUN=x run list_script
+  SEED=x run list_script
   [ "$status" -eq 2 ]
-  assert_contains "$output" "RUN_NUMBER must be a whole number"
+  assert_contains "$output" "ROTATION_SEED must be a whole number"
 
   for name in GITHUB_OUTPUT REPOSITORY LABEL; do
     run env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS=5 "$name=" \
@@ -247,7 +247,8 @@ list_script() {
 
   [ "$(step_value pr if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep != 'true'" ]
   [ "$(step_value list if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep == 'true'" ]
-  [ "$(step_value list env.RUN_NUMBER)" = '${{ github.run_number }}' ]
+  run step_value list env.ROTATION_SEED
+  [ "$status" -ne 0 ]
 }
 
 @test "the list mode runs the merge gates only when it finds pull requests" {
@@ -276,4 +277,13 @@ STUB
   [ "$(cat "$tmpdir/merge-args")" = "$(printf '%s\n' \
     '--repo trade-tariff/example --pr 7 --label low-risk --merge-method squash --required-workflow ci.yml' \
     '--repo trade-tariff/example --pr 42 --label low-risk --merge-method squash --required-workflow ci.yml')" ]
+}
+
+@test "the list mode without a seed still gives the maximum number of pull requests" {
+  export GH_PULLS_JSON='[{"number":3,"isDraft":false},{"number":1,"isDraft":false},{"number":2,"isDraft":false}]'
+  run env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS=2 \
+    "$repo_root/.github/actions/auto-merge-pr-bot/list-pull-requests.sh"
+
+  [ "$status" -eq 0 ]
+  [[ "$(cat "$GITHUB_OUTPUT")" =~ ^numbers=[123]\ [123]$ ]]
 }

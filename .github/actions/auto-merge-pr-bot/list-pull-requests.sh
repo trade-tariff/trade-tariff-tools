@@ -11,8 +11,9 @@ Usage: list-pull-requests.sh
 
 Write the open, non-draft pull requests that have the auto-merge label to
 GITHUB_OUTPUT as numbers=<n> <n> .... Write at most MAX_PULL_REQUESTS
-numbers. When more pull requests match, each run starts at a different place
-in the oldest-first list, from RUN_NUMBER, so every pull request gets a check.
+numbers. When more pull requests match, each run starts at a random place in
+the oldest-first list, so every pull request gets a check. Other events of the
+caller workflow do not change which pull requests a run selects.
 Write numbers= when no pull request matches or the lookup fails.
 
 Environment:
@@ -20,7 +21,7 @@ Environment:
   REPOSITORY         (required) owner/name of the repository.
   LABEL              (required) Pull request label that enables auto-merge.
   MAX_PULL_REQUESTS  (required) Positive whole number.
-  RUN_NUMBER         Number of the workflow run. Default 0.
+  ROTATION_SEED      Whole number that sets the start place. Default $RANDOM.
   GH_TOKEN           Token for gh.
 
 Exit codes:
@@ -55,9 +56,9 @@ if [[ ! "$MAX_PULL_REQUESTS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-run_number="${RUN_NUMBER:-0}"
-if [[ ! "$run_number" =~ ^[0-9]+$ ]]; then
-  echo "RUN_NUMBER must be a whole number: $run_number" >&2
+seed="${ROTATION_SEED:-$RANDOM}"
+if [[ ! "$seed" =~ ^[0-9]+$ ]]; then
+  echo "ROTATION_SEED must be a whole number: $seed" >&2
   exit 2
 fi
 
@@ -74,9 +75,9 @@ fi
 
 numbers="$(jq -r \
   --argjson max "$MAX_PULL_REQUESTS" \
-  --argjson run "$run_number" \
+  --argjson seed "$seed" \
   '[.[] | select(.isDraft | not) | .number] | sort
-   | if length > $max then ((($run * $max) % length) as $start | .[$start:] + .[:$start]) else . end
+   | if length > $max then (($seed % length) as $start | .[$start:] + .[:$start]) else . end
    | .[:$max] | map(tostring) | join(" ")' \
   <<< "$pulls")"
 
