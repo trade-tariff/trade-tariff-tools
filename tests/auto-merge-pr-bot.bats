@@ -172,7 +172,7 @@ step_value() {
 }
 
 list_script() {
-  env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS="${MAX:-5}" \
+  env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS="${MAX:-5}" RUN_NUMBER="${RUN:-0}" \
     "$repo_root/.github/actions/auto-merge-pr-bot/list-pull-requests.sh"
 }
 
@@ -181,7 +181,7 @@ list_script() {
 
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = "numbers=" ]
-  [ "$(cat "$GH_ARGS")" = "$(printf '%s\n' pr list --repo trade-tariff/example --state open --label low-risk --limit 100 --json number,isDraft)" ]
+  [ "$(cat "$GH_ARGS")" = "$(printf '%s\n' pr list --repo trade-tariff/example --state open --label low-risk --search 'draft:false sort:created-asc' --limit 100 --json number,isDraft)" ]
 }
 
 @test "the list mode gives one matching pull request" {
@@ -205,6 +205,16 @@ list_script() {
   [ "$(cat "$GITHUB_OUTPUT")" = "numbers=1 2" ]
 }
 
+@test "the list mode starts at a different place on each run" {
+  export GH_PULLS_JSON='[{"number":5,"isDraft":false},{"number":4,"isDraft":false},{"number":3,"isDraft":false},{"number":2,"isDraft":false},{"number":1,"isDraft":false}]'
+  for pair in "0:1 2" "1:3 4" "2:5 1" "3:2 3"; do
+    : > "$GITHUB_OUTPUT"
+    MAX=2 RUN="${pair%%:*}" run list_script
+    [ "$status" -eq 0 ]
+    [ "$(cat "$GITHUB_OUTPUT")" = "numbers=${pair#*:}" ]
+  done
+}
+
 @test "a failed list gives no numbers" {
   GH_FAIL=1 run list_script
 
@@ -217,6 +227,10 @@ list_script() {
   MAX=0 run list_script
   [ "$status" -eq 2 ]
   assert_contains "$output" "MAX_PULL_REQUESTS must be a positive whole number"
+
+  RUN=x run list_script
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "RUN_NUMBER must be a whole number"
 
   for name in GITHUB_OUTPUT REPOSITORY LABEL; do
     run env REPOSITORY=trade-tariff/example LABEL=low-risk MAX_PULL_REQUESTS=5 "$name=" \
@@ -233,6 +247,7 @@ list_script() {
 
   [ "$(step_value pr if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep != 'true'" ]
   [ "$(step_value list if)" = "steps.event.outputs.skip != 'true' && steps.event.outputs.sweep == 'true'" ]
+  [ "$(step_value list env.RUN_NUMBER)" = '${{ github.run_number }}' ]
 }
 
 @test "the list mode runs the merge gates only when it finds pull requests" {

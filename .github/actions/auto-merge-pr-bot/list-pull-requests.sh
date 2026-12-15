@@ -10,15 +10,17 @@ usage() {
 Usage: list-pull-requests.sh
 
 Write the open, non-draft pull requests that have the auto-merge label to
-GITHUB_OUTPUT as numbers=<n> <n> ..., oldest first. Write at most
-MAX_PULL_REQUESTS numbers. Write numbers= when no pull request matches or the
-lookup fails.
+GITHUB_OUTPUT as numbers=<n> <n> .... Write at most MAX_PULL_REQUESTS
+numbers. When more pull requests match, each run starts at a different place
+in the oldest-first list, from RUN_NUMBER, so every pull request gets a check.
+Write numbers= when no pull request matches or the lookup fails.
 
 Environment:
   GITHUB_OUTPUT      (required) File for step outputs.
   REPOSITORY         (required) owner/name of the repository.
   LABEL              (required) Pull request label that enables auto-merge.
   MAX_PULL_REQUESTS  (required) Positive whole number.
+  RUN_NUMBER         Number of the workflow run. Default 0.
   GH_TOKEN           Token for gh.
 
 Exit codes:
@@ -53,10 +55,17 @@ if [[ ! "$MAX_PULL_REQUESTS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+run_number="${RUN_NUMBER:-0}"
+if [[ ! "$run_number" =~ ^[0-9]+$ ]]; then
+  echo "RUN_NUMBER must be a whole number: $run_number" >&2
+  exit 2
+fi
+
 if ! pulls="$(gh pr list \
   --repo "$REPOSITORY" \
   --state open \
   --label "$LABEL" \
+  --search "draft:false sort:created-asc" \
   --limit 100 \
   --json number,isDraft)"; then
   echo "::warning::Unable to list open pull requests with the $LABEL label."
@@ -65,7 +74,10 @@ fi
 
 numbers="$(jq -r \
   --argjson max "$MAX_PULL_REQUESTS" \
-  '[.[] | select(.isDraft | not) | .number] | sort | .[:$max] | map(tostring) | join(" ")' \
+  --argjson run "$run_number" \
+  '[.[] | select(.isDraft | not) | .number] | sort
+   | if length > $max then ((($run * $max) % length) as $start | .[$start:] + .[:$start]) else . end
+   | .[:$max] | map(tostring) | join(" ")' \
   <<< "$pulls")"
 
 if [[ -z "$numbers" ]]; then
