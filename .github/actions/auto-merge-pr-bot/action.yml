@@ -3,8 +3,8 @@ description: >-
   Mint a trade-tariff-pr-bot token and run auto-merge-low-risk for the pull
   request of the current event. Use it in a job with `environment: pr-bot`
   that runs on pull_request_target, workflow_run, schedule or
-  workflow_dispatch. These events run from the default branch, so the
-  environment lets the job read the key. Never check out pull request code in
+  workflow_dispatch. The branch policy of the environment gives the key only
+  to runs from the protected branches. Never check out pull request code in
   that job.
   On schedule and workflow_dispatch, the action checks the open, non-draft
   pull requests that have the label, up to max-pull-requests. When more pull
@@ -12,8 +12,10 @@ description: >-
   so every pull request gets a check.
   This merges a pull request when the Copilot review arrives after CI, because
   review events that Copilot starts do not run. Set how often this happens with
-  the cron of the caller, for example `cron: "7,22,37,52 * * * *"` for every
-  15 minutes. Use minutes other than 0 to avoid the busy start of each hour.
+  the cron of the caller, for example `cron: "7,22,37,52 7-18 * * 1-5"` for
+  every 15 minutes on weekdays from 07:07 to 18:52 UTC. Late reviews occur
+  while people work, so runs at night and at weekends find nothing to merge.
+  Use minutes other than 0 to avoid the busy start of each hour.
 
 inputs:
   client-id:
