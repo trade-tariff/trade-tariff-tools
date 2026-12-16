@@ -508,6 +508,42 @@ run_orchestration() {
   assert_contains "$output" "does not have the low.risk label; skipping."
 }
 
+@test "orchestration skips a pull request with a blocking label" {
+  make_orchestration_harness
+
+  for blocking in "do not merge" "Do Not Merge" "do-not-merge" "WIP"; do
+    : > "$ORCHESTRATION_LOG"
+    export GH_REVIEW_REQUESTS_JSON="{\"labels\":[{\"name\":\"low-risk\"},{\"name\":\"$blocking\"}],\"headRefOid\":\"expected-head\"}"
+
+    run "$harness/auto-merge.sh" \
+      --repo trade-tariff/example \
+      --pr 42 \
+      --label low-risk \
+      --merge-method squash \
+      --required-workflow ci.yml
+
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$ORCHESTRATION_LOG")" -eq 1 ]
+    assert_contains "$output" "PR #42 has the $blocking label; skipping."
+    [ ! -s "$GH_MERGE_CAPTURE_FILE" ]
+  done
+}
+
+@test "orchestration does not block on a label that only contains a blocking word" {
+  make_orchestration_harness
+  export GH_REVIEW_REQUESTS_JSON='{"labels":[{"name":"low-risk"},{"name":"wiped-cache"}],"headRefOid":"expected-head"}'
+
+  run "$harness/auto-merge.sh" \
+    --repo trade-tariff/example \
+    --pr 42 \
+    --label low-risk \
+    --merge-method squash \
+    --required-workflow ci.yml
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"label; skipping."* ]]
+}
+
 @test "orchestration skips without touching gh when no GitHub token is available" {
   make_orchestration_harness
   unset GITHUB_TOKEN GH_TOKEN 2>/dev/null || true
