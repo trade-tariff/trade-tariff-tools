@@ -1,7 +1,7 @@
 name: Auto-merge low-risk PRs
 
 # Only the pr-bot environment gives this job the key. Its branch policy
-# allows only the protected branches, so GitHub refuses a run from any
+# allows only the protected branches, so GitHub refuses the job on any
 # other branch. The schedule merges a pull request when the Copilot review
 # arrives after CI. Do not check out pull request code.
 on:

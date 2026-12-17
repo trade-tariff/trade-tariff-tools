@@ -158,6 +158,17 @@ run_cleanup() {
   assert_contains "$output" "Usage: cleanup-preview-environments.sh"
 }
 
+@test "preview cleanup job gets the key only from the pr-bot environment" {
+  run ruby -ryaml -e '
+    jobs = YAML.load_file(ARGV.fetch(0)).fetch("jobs")
+    expected = { "name" => "pr-bot", "deployment" => false }
+    abort "cleanup must run in the pr-bot environment" unless jobs.fetch("cleanup")["environment"] == expected
+    abort "notifications must not use an environment" if jobs.fetch("notifications").key?("environment")
+  ' "$repo_root/.github/workflows/preview-cleanup.yml"
+
+  [ "$status" -eq 0 ]
+}
+
 @test "preview cleanup workflow delegates to the script" {
   workflow="$repo_root/.github/workflows/preview-cleanup.yml"
 
