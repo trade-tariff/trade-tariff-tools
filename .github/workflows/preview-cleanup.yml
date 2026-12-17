@@ -17,6 +17,11 @@ permissions:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    # Only the pr-bot environment gives this job the key. Its branch policy
+    # allows only main, so GitHub refuses the job on any other branch.
+    environment:
+      name: pr-bot
+      deployment: false
     outputs:
       destroyed_envs: ${{ steps.cleanup-step.outputs.destroyed_envs }}
       dry_run: ${{ steps.cleanup-step.outputs.dry_run }}
