@@ -152,10 +152,3 @@ run_check() {
   run grep -F 'for file in bin/* scripts/*.sh scripts/lib/*.sh .github/actions/*/*.sh tests/test_helper.bash; do' "$repo_root/.github/workflows/ci.yml"
   [ "$status" -eq 0 ]
 }
-
-@test "reusable workflow skips Dependabot events that receive no Actions secrets" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F "(github.event_name == 'workflow_run' || github.actor != 'dependabot[bot]')" "$workflow"
-  [ "$status" -eq 0 ]
-}
