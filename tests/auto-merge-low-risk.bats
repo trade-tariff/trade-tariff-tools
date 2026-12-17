@@ -425,10 +425,22 @@ teardown() {
   [[ "$output" != *"Cannot iterate over null"* ]]
 }
 
-@test "reusable workflow wires the current pull request state gate" {
+@test "auto-merge passes only the pr-bot App token and never falls back to another identity" {
+  action="$repo_root/.github/actions/auto-merge-low-risk/action.yml"
+  pr_bot_action="$repo_root/.github/actions/auto-merge-pr-bot/action.yml"
+
+  run grep -F 'github-app-token: ${{ steps.app-token.outputs.token }}' "$pr_bot_action"
+  [ "$status" -eq 0 ]
+  run grep -F 'GITHUB_TOKEN: ${{ inputs.github-app-token }}' "$action"
+  [ "$status" -eq 0 ]
+  run grep -E 'github-token|github\.token|GITHUB_TOKEN: \$\{\{ secrets|LEGACY_TOKEN|use-configured-bypass' "$action" "$pr_bot_action"
+  [ "$status" -ne 0 ]
+}
+
+@test "auto-merge wires the current pull request state gate" {
   action="$repo_root/.github/actions/auto-merge-low-risk/action.yml"
   orchestrator="$repo_root/.github/actions/auto-merge-low-risk/auto-merge.sh"
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
+  pr_bot_action="$repo_root/.github/actions/auto-merge-pr-bot/action.yml"
   ci_workflow="$repo_root/.github/workflows/ci.yml"
 
   run grep -F "required-workflow:" "$action"
@@ -447,7 +459,7 @@ teardown() {
   [ "$status" -eq 0 ]
   run grep -F -- '--match-head-commit "$expected_head"' "$orchestrator"
   [ "$status" -eq 0 ]
-  run grep -F 'required-workflow: ${{ inputs.required-workflow }}' "$workflow"
+  run grep -F 'required-workflow: ${{ inputs.required-workflow }}' "$pr_bot_action"
   [ "$status" -eq 0 ]
   [ -f "$repo_root/.github/actions/auto-merge-low-risk/check-pull-request-state-gate.sh" ]
   [ -f "$repo_root/.github/actions/auto-merge-low-risk/disable-auto-merge.sh" ]
@@ -699,96 +711,4 @@ EOF
   [ "$status" -eq 0 ]
   run grep -E '^(approve-pull-request|merge) ' "$ORCHESTRATION_LOG"
   [ "$status" -ne 0 ]
-}
-
-@test "reusable workflow only handles Copilot review events" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F "github.event_name != 'pull_request_review' ||" "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "github.event.review.user.login == 'copilot-pull-request-reviewer'" "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "contains(github.event.review.user.login, 'copilot')" "$workflow"
-  [ "$status" -ne 0 ]
-}
-
-@test "reusable workflow can read exact-head workflow runs" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F "actions: read" "$workflow"
-  [ "$status" -eq 0 ]
-}
-
-@test "reusable workflow mints a trade-tariff-pr-bot token scoped to the caller repo" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F 'uses: actions/create-github-app-token@v' "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F 'client-id: ${{ vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}' "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "private-key: \${{ secrets['pr-bot-app-private-key'] }}" "$workflow"
-  [ "$status" -eq 0 ]
-
-  # No `repositories:` input, so the installation token is scoped to the
-  # caller repository only.
-  run grep -E '^ +repositories:' "$workflow"
-  [ "$status" -ne 0 ]
-
-  for permission in \
-    'permission-actions: read' \
-    'permission-checks: read' \
-    'permission-contents: write' \
-    'permission-pull-requests: write'; do
-    run grep -F "$permission" "$workflow"
-    [ "$status" -eq 0 ]
-  done
-}
-
-@test "reusable workflow requires App credentials and never falls back to another identity" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-  action="$repo_root/.github/actions/auto-merge-low-risk/action.yml"
-
-  run grep -F 'github-app-token: ${{ steps.app-token.outputs.token }}' "$workflow"
-  [ "$status" -eq 0 ]
-  run grep -F 'GH_TOKEN: ${{ steps.app-token.outputs.token }}' "$workflow"
-  [ "$status" -eq 0 ]
-  run grep -F 'GITHUB_TOKEN: ${{ inputs.github-app-token }}' "$action"
-  [ "$status" -eq 0 ]
-
-  # Secrets stay optional: Dependabot events pass empty values, and the
-  # fail-fast step reports missing App credentials instead.
-  run grep -F 'required: true' "$workflow"
-  [ "$status" -ne 0 ]
-  run grep -E 'github-token|github.token|LEGACY_TOKEN|use-configured-bypass' "$workflow" "$action"
-  [ "$status" -ne 0 ]
-
-  run grep -F "if: env.PR_BOT_APP_CONFIGURED != 'true'" "$workflow"
-  [ "$status" -eq 0 ]
-}
-
-@test "reusable workflow gates on secret presence without exposing secret values" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F "PR_BOT_APP_CONFIGURED: >-" "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "if: env.PR_BOT_APP_CONFIGURED == 'true'" "$workflow"
-  [ "$status" -eq 0 ]
-
-  # Presence booleans only: no env may be assigned a bare secret value.
-  run grep -E "^ +[A-Z_]+: \\\$\{\{ secrets\[[^]]+\] \}\}$" "$workflow"
-  [ "$status" -ne 0 ]
-}
-
-@test "reusable workflow fails fast when the client ID variable is empty" {
-  workflow="$repo_root/.github/workflows/auto-merge-low-risk.yml"
-
-  run grep -F "if: vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID == ''" "$workflow"
-  [ "$status" -eq 0 ]
-  run grep -c -F 'pr-bot-app-id' "$workflow"
-  [ "$output" -eq 0 ]
 }
