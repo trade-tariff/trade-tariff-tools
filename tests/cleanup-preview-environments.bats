@@ -158,6 +158,17 @@ run_cleanup() {
   assert_contains "$output" "Usage: cleanup-preview-environments.sh"
 }
 
+@test "preview cleanup job gets the key only from the pr-bot environment" {
+  workflow="$repo_root/.github/workflows/preview-cleanup.yml"
+
+  run grep -Fx "    environment:" "$workflow"
+  [ "$status" -eq 0 ]
+  run grep -Fx "      name: pr-bot" "$workflow"
+  [ "$status" -eq 0 ]
+  run grep -Fx "      deployment: false" "$workflow"
+  [ "$status" -eq 0 ]
+}
+
 @test "preview cleanup workflow delegates to the script" {
   workflow="$repo_root/.github/workflows/preview-cleanup.yml"
 
