@@ -425,6 +425,18 @@ teardown() {
   [[ "$output" != *"Cannot iterate over null"* ]]
 }
 
+@test "auto-merge passes only the pr-bot App token and never falls back to another identity" {
+  action="$repo_root/.github/actions/auto-merge-low-risk/action.yml"
+  pr_bot_action="$repo_root/.github/actions/auto-merge-pr-bot/action.yml"
+
+  run grep -F 'github-app-token: ${{ steps.app-token.outputs.token }}' "$pr_bot_action"
+  [ "$status" -eq 0 ]
+  run grep -F 'GITHUB_TOKEN: ${{ inputs.github-app-token }}' "$action"
+  [ "$status" -eq 0 ]
+  run grep -E 'github-token|github\.token|GITHUB_TOKEN: \$\{\{ secrets|LEGACY_TOKEN|use-configured-bypass' "$action" "$pr_bot_action"
+  [ "$status" -ne 0 ]
+}
+
 @test "auto-merge wires the current pull request state gate" {
   action="$repo_root/.github/actions/auto-merge-low-risk/action.yml"
   orchestrator="$repo_root/.github/actions/auto-merge-low-risk/auto-merge.sh"
