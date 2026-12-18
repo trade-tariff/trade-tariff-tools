@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       app-client-id:
-        description: Client ID of the GitHub App that owns checkout-app-private-key and modules-app-private-key. Set it together with both keys from the same App. Leave empty for trade-tariff-pr-bot.
+        description: Client ID of the GitHub App that owns checkout-app-private-key and modules-app-private-key. Set it together with both keys from the same App. Required when you pass a key.
         type: string
         required: false
         default: ''
@@ -67,10 +67,10 @@ on:
         description: The Slack webhook URL to send notifications to
         required: true
       modules-app-private-key:
-        description: Private key of the trade-tariff-pr-bot GitHub App
+        description: Private key of the app-client-id GitHub App
         required: false
       checkout-app-private-key:
-        description: Private key of the trade-tariff-pr-bot GitHub App
+        description: Private key of the app-client-id GitHub App
         required: false
       basic-password:
         description: The basic auth password
@@ -126,7 +126,7 @@ jobs:
         with:
           repository: ${{ steps.actual-ref.outputs.actual_repo }}
           ref: ${{ steps.actual-ref.outputs.actual_ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
 
       - id: environment-config
@@ -198,14 +198,14 @@ jobs:
         with:
           repository: ${{ needs.configure.outputs.actual_repo }}
           ref: ${{ needs.configure.outputs.actual_ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       - uses: trade-tariff/trade-tariff-tools/.github/actions/terraform-plan@main
         with:
           environment: ${{ inputs.environment }}
           ref: ${{ needs.configure.outputs.docker_tag }}
           role-to-assume: ${{ needs.configure.outputs.iam_role_arn }}
-          modules-client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          modules-client-id: ${{ inputs.app-client-id }}
           modules-app-private-key: ${{ secrets.modules-app-private-key }}
       - uses: trade-tariff/trade-tariff-tools/.github/actions/build-and-push@main
         with:
@@ -227,7 +227,7 @@ jobs:
           repository: ${{ needs.configure.outputs.actual_repo }}
           ref: ${{ needs.configure.outputs.actual_ref }}
           fetch-depth: 0
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       # db-migrate runs terraform init, so git needs the token first.
       # terraform-apply logs in again on its own, so deploys without migrations
@@ -237,7 +237,7 @@ jobs:
       - uses: trade-tariff/trade-tariff-tools/.github/actions/setup-private-terraform-modules@main
         if: ${{ inputs.migrate || inputs.force-migrate }}
         with:
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.modules-app-private-key }}
       - uses: trade-tariff/trade-tariff-tools/.github/actions/db-migrate@main
         if: ${{ inputs.migrate || inputs.force-migrate }}
@@ -254,7 +254,7 @@ jobs:
           ref: ${{ needs.configure.outputs.docker_tag }}
           role-to-assume: ${{ needs.configure.outputs.iam_role_arn }}
           vars: ${{ inputs.terraform-vars }}
-          modules-client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          modules-client-id: ${{ inputs.app-client-id }}
           modules-app-private-key: ${{ secrets.modules-app-private-key }}
 
   tag:
@@ -268,7 +268,7 @@ jobs:
         with:
           repository: ${{ needs.configure.outputs.actual_repo }}
           ref: ${{ needs.configure.outputs.actual_ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       - uses: trade-tariff/trade-tariff-tools/.github/actions/tag-production@main
         with:
@@ -318,14 +318,14 @@ jobs:
         with:
           repository: ${{ needs.configure.outputs.actual_repo }}
           ref: ${{ needs.configure.outputs.actual_ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       - uses: trade-tariff/trade-tariff-tools/.github/actions/rollback@main
         with:
           environment: ${{ inputs.environment }}
           previous-ref: ${{ needs.configure.outputs.previous_docker_tag }}
           role-to-assume: ${{ needs.configure.outputs.iam_role_arn }}
-          modules-client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          modules-client-id: ${{ inputs.app-client-id }}
           modules-app-private-key: ${{ secrets.modules-app-private-key }}
 
   notify:
@@ -346,7 +346,7 @@ jobs:
         with:
           repository: ${{ needs.configure.outputs.actual_repo }}
           ref: ${{ needs.configure.outputs.actual_ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       - id: workflow-source
         env:
@@ -361,7 +361,7 @@ jobs:
           repository: ${{ steps.workflow-source.outputs.repository }}
           ref: ${{ steps.workflow-source.outputs.sha }}
           path: .trade-tariff-tools
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
       - id: result
         env:
@@ -402,7 +402,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@v3.4.0
         with:
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: read

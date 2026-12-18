@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       app-client-id:
-        description: Client ID of the GitHub App that owns checkout-app-private-key. Set it together with a key from the same App. Leave empty for trade-tariff-pr-bot.
+        description: Client ID of the GitHub App that owns checkout-app-private-key. Set it together with a key from the same App. Required when you pass a key.
         type: string
         required: false
         default: ''
@@ -55,7 +55,7 @@ on:
         description: 'Secret token sent in X-WAF-Bypass header to bypass WAF bot control'
         required: false
       checkout-app-private-key:
-        description: 'The private key of the trade-tariff-pr-bot GitHub App.'
+        description: 'The private key of the app-client-id GitHub App.'
         required: false
 
 jobs:
@@ -67,7 +67,7 @@ jobs:
         with:
           repository: trade-tariff/trade-tariff-e2e-tests
           ref: ${{ inputs.ref }}
-          client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}
+          client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
 
       - uses: actions/setup-node@v7.2.0
