@@ -348,21 +348,7 @@ jobs:
           ref: ${{ needs.configure.outputs.actual_ref }}
           client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.checkout-app-private-key }}
-      - id: workflow-source
-        env:
-          JOB_CONTEXT: ${{ toJson(job) }}
-        run: |
-          {
-            echo "repository=$(echo "$JOB_CONTEXT" | jq -r '.workflow_repository')"
-            echo "sha=$(echo "$JOB_CONTEXT" | jq -r '.workflow_sha')"
-          } >> "$GITHUB_OUTPUT"
-      - uses: trade-tariff/trade-tariff-tools/.github/actions/checkout-application-repository@main
-        with:
-          repository: ${{ steps.workflow-source.outputs.repository }}
-          ref: ${{ steps.workflow-source.outputs.sha }}
-          path: .trade-tariff-tools
-          client-id: ${{ inputs.app-client-id }}
-          private-key: ${{ secrets.checkout-app-private-key }}
+      - uses: trade-tariff/trade-tariff-tools/.github/actions/copy-deploy-scripts@main
       - id: result
         env:
           # The arm64 build runs in configure, so a configure failure is a build failure.

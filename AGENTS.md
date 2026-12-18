@@ -174,9 +174,11 @@ A reusable workflow runs in the caller repository, so `github.action_path` is
 not available to it. Do not put logic in a reusable workflow. Call a
 first-party composite action.
 
-Exception: `deploy-ecs.yml` checks out this repository at `job.workflow_sha`
-into `.trade-tariff-tools` and runs `scripts/*.sh`. Use this only when the
-script version must match the reusable workflow SHA exactly.
+Exception: the `deploy-ecs.yml` and `deploy-ecs-v2.yml` notify jobs use the
+`copy-deploy-scripts` action to copy `scripts/deploy-*.sh` into
+`.trade-tariff-tools/scripts`, then run them. Do not check out this repository
+in a reusable workflow: callers without an App key cannot read it when it is
+internal.
 
 ### Script contract
 
