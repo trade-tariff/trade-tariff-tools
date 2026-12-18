@@ -71,16 +71,16 @@ setup() {
   local name file
   for name in deploy-ecs deploy-ecs-v2; do
     file="$workflows/$name.yml"
-    # Six app repo checkouts and the tools self-checkout.
+    # Six app repo checkouts.
     run grep -c -F "$new_action" "$file"
-    [ "$output" -eq 7 ]
+    [ "$output" -eq 6 ]
     # Count only the client-id inputs of the checkout action steps, not the
     # one that goes to the Terraform modules action.
     run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*inputs\.app-client-id/) c++} END {print c + 0}' "$file"
-    [ "$output" -eq 7 ]
+    [ "$output" -eq 6 ]
     # One more for the PR lookup token in the notify job.
     run grep -c -E '^[[:space:]]+private-key: .*secrets\.checkout-app-private-key' "$file"
-    [ "$output" -eq 8 ]
+    [ "$output" -eq 7 ]
   done
 
   file="$workflows/destroy-ecs.yml"
@@ -92,13 +92,15 @@ setup() {
   [ "$output" -eq 1 ]
 }
 
-@test "the tools self-checkout uses the checkout action, so it works when tools is internal" {
+@test "the notify job gets the tools scripts without a token, so it works when tools is internal" {
   local name file
   for name in deploy-ecs deploy-ecs-v2; do
     file="$workflows/$name.yml"
     run grep -c 'actions/checkout@' "$file"
     [ "$output" -eq 0 ]
     run grep -c -E '^[[:space:]]+path: "?\.trade-tariff-tools"?$' "$file"
+    [ "$output" -eq 0 ]
+    run grep -c -F 'trade-tariff/trade-tariff-tools/.github/actions/copy-deploy-scripts@main' "$file"
     [ "$output" -eq 1 ]
   done
 }

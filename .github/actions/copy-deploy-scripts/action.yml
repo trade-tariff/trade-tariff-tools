@@ -1,0 +1,11 @@
+name: 'Copy deploy scripts'
+description: 'Copies the deploy notify scripts of this repository into .trade-tariff-tools/scripts in the workspace. The runner downloads this action with organization access, so the caller needs no token to read this repository.'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Copy the deploy scripts
+      shell: bash
+      run: |
+        mkdir -p .trade-tariff-tools/scripts
+        cp "${{ github.action_path }}"/../../../scripts/deploy-*.sh .trade-tariff-tools/scripts/

@@ -261,20 +261,14 @@ STUB
   [ "$status" -eq 0 ]
 }
 
-@test "deploy-ecs checks out the reusable workflow source for the shared pr-info script" {
+@test "deploy-ecs copies the shared scripts without a checkout of tools" {
   workflow="$repo_root/.github/workflows/deploy-ecs.yml"
 
-  run grep -F "JOB_CONTEXT: \${{ toJson(job) }}" "$workflow"
+  run grep -F "uses: trade-tariff/trade-tariff-tools/.github/actions/copy-deploy-scripts@main" "$workflow"
   [ "$status" -eq 0 ]
 
-  run grep -F "repository: \${{ steps.workflow-source.outputs.repository }}" "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "ref: \${{ steps.workflow-source.outputs.sha }}" "$workflow"
-  [ "$status" -eq 0 ]
-
-  run grep -F "path: .trade-tariff-tools" "$workflow"
-  [ "$status" -eq 0 ]
+  run grep -F "workflow-source" "$workflow"
+  [ "$status" -eq 1 ]
 }
 
 @test "deploy-ecs sends caller repository and triggering sha to pr-info" {
