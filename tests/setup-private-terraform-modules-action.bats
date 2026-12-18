@@ -110,8 +110,8 @@ first_line_of() {
     [ -n "$login" ] || fail "$name does not log in before migrations"
     [ "$login" -lt "$migrate" ] || fail "$name logs in after db-migrate"
 
-    # plan, apply and rollback each get the client ID variable and the key secret.
-    run grep -c 'modules-client-id: .*vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID' "$file"
+    # plan, apply and rollback each get the client ID input and the key secret.
+    run grep -c 'modules-client-id: .*inputs.app-client-id' "$file"
     [ "$output" -eq 3 ]
     run grep -c 'modules-app-private-key: ' "$file"
     [ "$output" -eq 3 ]
@@ -127,9 +127,9 @@ first_line_of() {
   done
 }
 
-@test "destroy-ecs passes the client ID variable and the key secret to terraform-destroy" {
+@test "destroy-ecs passes the client ID input and the key secret to terraform-destroy" {
   local file="$repo_root/.github/workflows/destroy-ecs.yml"
-  run grep -F 'modules-client-id: ${{ inputs.app-client-id || vars.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID }}' "$file"
+  run grep -F 'modules-client-id: ${{ inputs.app-client-id }}' "$file"
   [ "$status" -eq 0 ]
   run grep -F 'modules-app-private-key: ${{ secrets.modules-app-private-key }}' "$file"
   [ "$status" -eq 0 ]

@@ -67,7 +67,7 @@ setup() {
   done
 }
 
-@test "every app repo checkout gets the client ID variable and the key secret" {
+@test "every app repo checkout gets the client ID input and the key secret" {
   local name file
   for name in deploy-ecs deploy-ecs-v2; do
     file="$workflows/$name.yml"
@@ -76,7 +76,7 @@ setup() {
     [ "$output" -eq 7 ]
     # Count only the client-id inputs of the checkout action steps, not the
     # one that goes to the Terraform modules action.
-    run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID/) c++} END {print c + 0}' "$file"
+    run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*inputs\.app-client-id/) c++} END {print c + 0}' "$file"
     [ "$output" -eq 7 ]
     # One more for the PR lookup token in the notify job.
     run grep -c -E '^[[:space:]]+private-key: .*secrets\.checkout-app-private-key' "$file"
@@ -86,7 +86,7 @@ setup() {
   file="$workflows/destroy-ecs.yml"
   run grep -c -F "$new_action" "$file"
   [ "$output" -eq 1 ]
-  run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID/) c++} END {print c + 0}' "$file"
+  run awk -v action="$new_action" 'index($0, action) {n = 6; next} n > 0 {n--; if ($0 ~ /client-id: .*inputs\.app-client-id/) c++} END {print c + 0}' "$file"
   [ "$output" -eq 1 ]
   run grep -c -F 'secrets.checkout-app-private-key' "$file"
   [ "$output" -eq 1 ]
@@ -109,11 +109,10 @@ setup() {
     file="$workflows/$name.yml"
     run grep -Fx -A 3 '      app-client-id:' "$file"
     assert_contains "$output" 'required: false'
-    run grep -E 'vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID' "$file"
-    if [ "$status" -eq 0 ]; then
-      run grep -vE 'inputs\.app-client-id \|\| vars\.TRADE_TARIFF_PR_BOT_GITHUB_CLIENT_ID' <<< "$output"
-      [ -z "$output" ] || fail "$name has a client ID that ignores app-client-id: $output"
-    fi
+    # No fallback to the trade-tariff-pr-bot App: its key is only in the
+    # pr-bot environment, which deploys do not use.
+    run grep -E 'PR_BOT|trade-tariff-pr-bot' "$file"
+    [ "$status" -ne 0 ] || fail "$name still refers to trade-tariff-pr-bot: $output"
   done
 }
 

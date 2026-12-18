@@ -43,7 +43,7 @@ runs:
     - name: Check the client ID
       if: ${{ inputs.client-id == '' && inputs.private-key != '' && inputs.repository != github.repository }}
       shell: bash
-      run: echo "::error::A private key was given but the client ID is empty. Check that the org-level client ID variable for this App is visible to this repository." && exit 1
+      run: echo "::error::A private key was given but the client ID is empty. Pass app-client-id with the key, and check that the org-level client ID variable for that App is visible to this repository." && exit 1
 
     # The calling repo can always read itself, so it needs no app token. The
     # token can only read the one repo. The action masks it and revokes it when
