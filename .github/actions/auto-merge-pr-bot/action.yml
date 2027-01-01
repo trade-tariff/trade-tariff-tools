@@ -77,7 +77,7 @@ runs:
     - name: Mint trade-tariff-pr-bot token
       id: app-token
       if: steps.event.outputs.skip != 'true'
-      uses: actions/create-github-app-token@v3.4.0
+      uses: actions/create-github-app-token@v3.5.0
       with:
         client-id: ${{ inputs.client-id }}
         private-key: ${{ inputs.private-key }}
